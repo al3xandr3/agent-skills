@@ -1,8 +1,8 @@
 ## What it does
 
-`regression-drivers-report` answers "what drives this number?" for a CSV or TSV file. You name the target column (price, cost, revenue, duration, score). The skill trains a LightGBM regression, ranks the top 5 factors with SHAP, and writes a 5 to 6 slide PowerPoint next to your file: summary, model quality, top factors, actual vs predicted chart, SHAP plot, and warnings.
+`regression-drivers-report` answers "what drives this number?" for a CSV or TSV file. You name the target column (price, cost, revenue, duration, score). The skill trains a LightGBM regression, ranks the top 5 input columns by SHAP impact, and writes a 5 to 6 slide PowerPoint next to your file: summary, model quality, top factors, actual vs predicted chart, SHAP plot, and warnings.
 
-It reports honestly. Every result gets a quality label (Good Fit, Moderate Fit, Weak Model, Overfitting), and the agent checks for leakage and says "the model relies on", never "X causes".
+It reports honestly. Every result gets a quality label (Good Fit, Moderate Fit, Weak Model, Overfitting, Not Measurable), small test sets are flagged, and the agent checks for leakage and says "the model relies on", never "X causes".
 
 ## When to reach for it
 
@@ -10,13 +10,13 @@ Type `/regression-drivers-report`, or the agent reaches for it automatically whe
 
 ## Prerequisites
 
-Python 3.11 or later and [uv](https://docs.astral.sh/uv/) (or pip). The first run installs pandas, scikit-learn, LightGBM, SHAP, plotly, Kaleido and python-pptx. Kaleido needs Chrome or Chromium to save the chart.
+Python 3.11 or later and [uv](https://docs.astral.sh/uv/) (or pip). The first run installs pandas, scikit-learn, LightGBM, matplotlib, Pillow and python-pptx.
 
 ## How it works
 
-1. The agent shows the columns and suggests targets; you pick the target and any columns to leave out.
-2. Preprocessing is automatic and logged: rows with missing values are dropped, skewed columns are log-transformed, text columns are one-hot encoded.
-3. 70/15/15 train, validation and test split; SHAP on the test set.
+1. The agent lists the columns and candidate targets; you pick the target and any columns to leave out.
+2. Preprocessing is automatic and logged: rows without a target are dropped, a skewed target is modeled on a log scale (metrics stay in its own units), text columns become one 0/1 column per value.
+3. 70/15/15 train, validation and test split. Each text column gets one impact, not one per value.
 
 Every rule and threshold is in [references/method.md](../../skills/data/regression-drivers-report/references/method.md).
 
@@ -26,7 +26,7 @@ Every rule and threshold is in [references/method.md](../../skills/data/regressi
 No. SHAP shows what the model relies on. A factor can be a proxy for something else, or a leak: a column that contains the answer. The agent flags a single factor with most of the impact as a possible leak.
 
 **My data is a time series. Is the split right?**
-No. Rows are split at random, so the model sees the future during training. Treat the result as optimistic.
+No. Rows are split at random, so the model sees the future during training. Treat the result as optimistic. The same holds when one customer or item appears in many rows.
 
 ## It's working if
 

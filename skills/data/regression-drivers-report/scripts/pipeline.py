@@ -1,432 +1,393 @@
 """
 Regression drivers pipeline: LightGBM regression, SHAP factor ranking,
 and a PowerPoint report.
+
+SHAP values come from LightGBM itself (`predict(pred_contrib=True)`), which
+computes exact TreeSHAP. The values of a text column's one-hot columns are
+summed, so every input column gets one impact and one direction.
 """
 
-import pandas as pd
-import numpy as np
-from pathlib import Path
-import warnings
-from typing import Dict, List, Tuple, Optional
 import tempfile
-import re
 from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
 
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
-from lightgbm import LGBMRegressor
 import lightgbm as lgb
-import shap
-import matplotlib.pyplot as plt
-import plotly.graph_objects as go
-from pptx import Presentation
-from pptx.util import Inches, Pt
-from pptx.enum.text import PP_ALIGN
-from pptx.dml.color import RGBColor
+import matplotlib
 
-warnings.filterwarnings('ignore')
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from PIL import Image
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.util import Inches, Pt
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+
+MIN_ROWS = 30
+MIN_TEST_ROWS = 30
+MIN_LEVEL_ROWS = 5
+MAX_LEVELS = 20
+SKEW_LIMIT = 1.5
+OTHER = "(other)"
+MISSING = "(missing)"
+
+
+def fmt_impact(x: float) -> str:
+    """3 significant digits without scientific notation: 6,503 / 12.4 / 0.0218."""
+    return f"{x:,.0f}" if x >= 100 else f"{x:.3g}"
+
+
+def fmt_r2(value: float) -> str:
+    return "n/a" if np.isnan(value) else f"{value:.3f}"
+
+
+def looks_like_row_id(s: pd.Series) -> bool:
+    """An integer column that counts up with a new value on every row."""
+    s = s.dropna()
+    return (pd.api.types.is_integer_dtype(s) and len(s) > 0
+            and s.is_unique and s.is_monotonic_increasing)
 
 
 class RegressionPipeline:
-    """Main pipeline for automated regression analysis."""
+    """Load, preprocess, train, evaluate, explain, report."""
 
     def __init__(self, data_path: str):
-        """Initialize pipeline with data path."""
         self.data_path = Path(data_path)
-        self.data = None
-        self.model = None
-        self.results = {}
-        self.temp_dir = tempfile.mkdtemp()
-
         if not self.data_path.exists():
             raise FileNotFoundError(f"File not found: {data_path}")
+        self.data: Optional[pd.DataFrame] = None
+        self.model: Optional[lgb.LGBMRegressor] = None
+        self.results: Dict = {}
+        self._factors: Optional[List[Dict]] = None
 
+    # ------------------------------------------------------------------ load
     def load_and_validate(self) -> Dict:
-        """Load data and return preview + suggested targets."""
-        # Determine file type and load
-        if self.data_path.suffix.lower() == '.csv':
-            self.data = pd.read_csv(self.data_path, sep=',', on_bad_lines='skip')
-        elif self.data_path.suffix.lower() == '.tsv':
-            self.data = pd.read_csv(self.data_path, sep='\t', on_bad_lines='skip')
-        else:
-            raise ValueError(f"Unsupported file format: {self.data_path.suffix}. Use CSV or TSV.")
+        """Load the file and return its shape and the candidate targets."""
+        suffix = self.data_path.suffix.lower()
+        if suffix not in (".csv", ".tsv"):
+            raise ValueError(f"Unsupported file format: {suffix}. Use CSV or TSV.")
+        sep = "\t" if suffix == ".tsv" else ","
+        self.data = pd.read_csv(self.data_path, sep=sep, on_bad_lines="warn")
 
-        # Validate minimum size
-        if len(self.data) < 30:
-            raise ValueError(f"Dataset too small: {len(self.data)} rows. Need at least 30 rows for regression.")
+        if len(self.data) < MIN_ROWS:
+            raise ValueError(f"Dataset too small: {len(self.data)} rows. Need at least {MIN_ROWS}.")
 
-        # Analyze data
-        info = {
-            'rows': len(self.data),
-            'columns': len(self.data.columns),
-            'missing': self.data.isna().sum().sum(),
-            'preview': self.data.head(),
-            'suggested_targets': self._suggest_target_columns()
+        return {
+            "rows": len(self.data),
+            "columns": len(self.data.columns),
+            "missing": int(self.data.isna().sum().sum()),
+            "candidate_targets": self._candidate_targets(),
         }
 
-        return info
+    def _candidate_targets(self) -> List[str]:
+        """Numeric columns with 3+ distinct values that are not row IDs, in file order."""
+        return [c for c in self.data.columns
+                if pd.api.types.is_numeric_dtype(self.data[c])
+                and not pd.api.types.is_bool_dtype(self.data[c])
+                and self.data[c].nunique() >= 3
+                and not looks_like_row_id(self.data[c])]
 
-    def _suggest_target_columns(self) -> List[Tuple[str, float]]:
-        """Suggest target columns based on variance and type."""
-        numeric_cols = self.data.select_dtypes(include=[np.number]).columns
-        suggestions = []
-
-        for col in numeric_cols:
-            # Check if numeric and has variance
-            if self.data[col].nunique() >= 3:
-                variance = self.data[col].var()
-                suggestions.append((col, variance))
-
-        # Sort by variance (columns with more variance are better targets)
-        suggestions.sort(key=lambda x: x[1], reverse=True)
-        return suggestions[:3]
-
+    # ------------------------------------------------------------ preprocess
     def auto_preprocess(self, target: str, features: List[str]) -> pd.DataFrame:
-        """Apply automatic preprocessing with smart defaults."""
-        # Validate target
-        if target not in self.data.columns:
+        """Validate the choice and encode the features."""
+        cols = self.data.columns
+        if target not in cols:
             raise ValueError(f"Target column '{target}' not found in dataset.")
-
-        if not pd.api.types.is_numeric_dtype(self.data[target]):
-            raise ValueError(
-                f"Target column '{target}' is not numeric (type: {self.data[target].dtype}). "
-                f"For regression, please select a numeric column."
-            )
-
-        if self.data[target].nunique() < 3:
-            raise ValueError(
-                f"Target column '{target}' has only {self.data[target].nunique()} unique values. "
-                f"Need at least 3 unique values for regression."
-            )
-
-        # Validate features
-        if len(features) == 0:
+        if not features:
             raise ValueError("At least 1 feature column must be selected.")
+        unknown = [f for f in features if f not in cols]
+        if unknown:
+            raise ValueError(f"Feature columns not found: {', '.join(unknown)}")
+        if target in features:
+            raise ValueError(f"Target column '{target}' is also listed as a feature.")
+        y = self.data[target]
+        if not pd.api.types.is_numeric_dtype(y) or pd.api.types.is_bool_dtype(y):
+            raise ValueError(f"Target column '{target}' is not numeric (type: {y.dtype}).")
 
-        # Select columns
-        selected_cols = [target] + features
-        data_subset = self.data[selected_cols].copy()
+        log: List[str] = []
+        df = self.data.loc[y.notna(), [target] + features]
+        dropped = len(self.data) - len(df)
+        if dropped:
+            log.append(f"Removed {dropped} rows with a missing target")
+        if len(df) < MIN_ROWS:
+            raise ValueError(f"Only {len(df)} rows have a target value. Need at least {MIN_ROWS}.")
+        if df[target].nunique() < 3:
+            raise ValueError(f"Target column '{target}' has fewer than 3 distinct values.")
 
-        # Remove missing values
-        initial_rows = len(data_subset)
-        data_subset = data_subset.dropna()
-        removed_rows = initial_rows - len(data_subset)
+        y = df[target].astype(float)
 
-        preprocessing_log = []
-        if removed_rows > 0:
-            preprocessing_log.append(f"Removed {removed_rows} rows with missing values")
+        # The model sees safe names f0, f1, ...: LightGBM rejects names with JSON characters.
+        encoded: Dict[str, pd.Series] = {}
+        self.groups: Dict[str, List[str]] = {}      # input column -> its model columns
+        self.levels: Dict[str, pd.Series] = {}      # text column -> its (lumped) values
+        for f in features:
+            s = df[f]
+            if pd.api.types.is_numeric_dtype(s):
+                key = f"f{len(encoded)}"
+                encoded[key] = s.astype(float)
+                self.groups[f] = [key]
+                continue
+            values = s.astype("string").fillna(MISSING)
+            if s.notna().all() and values.is_unique:
+                log.append(f"Left out '{f}': every row has a different value (an ID or free text)")
+                continue
+            counts = values.value_counts()
+            if len(counts) > MAX_LEVELS:
+                keep = counts.index[:MAX_LEVELS]
+                values = values.where(values.isin(keep), OTHER)
+                log.append(f"'{f}': kept the {MAX_LEVELS} most common of {len(counts)} values, "
+                           f"grouped the rest as {OTHER}")
+            self.levels[f] = values
+            self.groups[f] = []
+            for level in sorted(values.unique()):
+                key = f"f{len(encoded)}"
+                encoded[key] = (values == level).astype(float)
+                self.groups[f].append(key)
+        if not encoded:
+            raise ValueError("No usable feature columns are left.")
+        if self.levels:
+            log.append(f"Text columns split into one 0/1 column per value: {', '.join(self.levels)}")
 
-        # Auto log-transform target if skewed
-        target_skew = data_subset[target].skew()
-        if target_skew > 1.5 and data_subset[target].min() >= 0:
-            data_subset[target] = np.log(data_subset[target] + 1)
-            preprocessing_log.append(f"Applied log transform to target '{target}' (skewness: {target_skew:.2f})")
-            self.results['target_log_transformed'] = True
-        else:
-            self.results['target_log_transformed'] = False
-
-        # Auto log-transform skewed features
-        numeric_features = [f for f in features if pd.api.types.is_numeric_dtype(data_subset[f])]
-        for feat in numeric_features:
-            if data_subset[feat].min() >= 0:
-                skew_val = data_subset[feat].skew()
-                if skew_val > 1.5:
-                    data_subset[feat] = np.log(data_subset[feat] + 1)
-                    preprocessing_log.append(f"Applied log transform to '{feat}' (skewness: {skew_val:.2f})")
-
-        # Auto remove outliers (>99th percentile) if significant
-        for feat in numeric_features:
-            mean_val = data_subset[feat].mean()
-            std_val = data_subset[feat].std()
-            if std_val > 0:
-                outlier_mask = (data_subset[feat] < mean_val - 3*std_val) | (data_subset[feat] > mean_val + 3*std_val)
-                outlier_pct = outlier_mask.sum() / len(data_subset) * 100
-
-                if outlier_pct > 5:
-                    # Remove values above 99th percentile
-                    percentile_99 = np.percentile(data_subset[feat], 99)
-                    before = len(data_subset)
-                    data_subset = data_subset[data_subset[feat] <= percentile_99]
-                    after = len(data_subset)
-                    if before - after > 0:
-                        preprocessing_log.append(f"Removed {before - after} outliers from '{feat}' (>{outlier_pct:.1f}% outliers)")
-
-        # Identify categorical features (support pandas 3.0 str dtype)
-        cat_features = [f for f in features if f in data_subset.columns and
-                       (pd.api.types.is_object_dtype(data_subset[f]) or
-                        pd.api.types.is_string_dtype(data_subset[f]))]
-
-        if cat_features:
-            preprocessing_log.append(f"Categorical features detected: {', '.join(cat_features)}")
-            # One-hot encode categorical features (LightGBM 4.x compatibility)
-            # Keep target column separate during encoding
-            target_data = data_subset[target].copy()
-            data_subset = data_subset.drop(target, axis=1)
-            data_subset = pd.get_dummies(data_subset, columns=cat_features, drop_first=True)
-            data_subset[target] = target_data
-            preprocessing_log.append(f"One-hot encoded categorical features")
-
-        self.preprocessed_data = data_subset
+        self.X = pd.DataFrame(encoded, index=df.index)
+        self.y = y
         self.target_col = target
-        self.feature_cols = [f for f in data_subset.columns if f != target]
-        self.cat_features = cat_features
-        self.results['preprocessing_log'] = preprocessing_log
-        self.results['final_rows'] = len(data_subset)
-        self.results['n_features'] = len(features)
+        self.results["preprocessing_log"] = log
+        self.results["final_rows"] = len(df)
+        self.results["n_features"] = len(self.groups)
+        return self.X
 
-        return data_subset
+    # ------------------------------------------------------------------ train
+    def _to_model_scale(self, y):
+        return np.log1p(y) if self.log_target else y
 
-    def train_model(self) -> LGBMRegressor:
-        """Train LightGBM with early stopping."""
-        y = self.preprocessed_data[self.target_col]
-        X = self.preprocessed_data.drop(self.target_col, axis=1)
+    def _to_target_scale(self, y):
+        return np.expm1(y) if self.log_target else y
 
-        # Split data: 70/15/15
-        X_train, X_temp, y_train, y_temp = train_test_split(X, y, test_size=0.30, random_state=42)
-        X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.50, random_state=42)
+    def train_model(self) -> lgb.LGBMRegressor:
+        """70/15/15 random split; LightGBM with early stopping on the validation set."""
+        X_train, X_rest, y_train, y_rest = train_test_split(self.X, self.y, test_size=0.30, random_state=42)
+        X_val, X_test, y_val, y_test = train_test_split(X_rest, y_rest, test_size=0.50, random_state=42)
 
-        # Train model
-        self.model = LGBMRegressor(
-            objective='regression',
-            metric='rmse',
-            boosting_type='gbdt',
-            num_leaves=31,
+        # Decided on training rows only, so the holdout does not shape the model.
+        skew = y_train.skew()
+        # The whole target must be >= 0: log1p of a holdout value of -1 or below is undefined.
+        self.log_target = bool(skew > SKEW_LIMIT and self.y.min() >= 0)
+        self.results["target_log_transformed"] = self.log_target
+        if self.log_target:
+            self.results["preprocessing_log"].append(
+                f"Trained on log({self.target_col} + 1) because it is skewed ({skew:.2f}); "
+                f"metrics and the chart are back in {self.target_col}'s own units")
+
+        self.model = lgb.LGBMRegressor(
+            n_estimators=1000,
             learning_rate=0.05,
-            feature_fraction=0.9,
-            n_estimators=200,
-            verbose=-1
+            num_leaves=31,
+            colsample_bytree=0.9,
+            # LightGBM's default of 20 rows per leaf allows no split at all on small files.
+            min_child_samples=max(2, min(20, len(X_train) // 10)),
+            random_state=42,
+            verbose=-1,
         )
-
         self.model.fit(
-            X_train, y_train,
-            eval_set=[(X_val, y_val)],
-            callbacks=[lgb.early_stopping(stopping_rounds=15), lgb.log_evaluation(period=0)]
+            X_train, self._to_model_scale(y_train),
+            eval_set=[(X_val, self._to_model_scale(y_val))],
+            callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
         )
-
-        # Store splits for evaluation
         self.X_train, self.X_val, self.X_test = X_train, X_val, X_test
         self.y_train, self.y_val, self.y_test = y_train, y_val, y_test
-
         return self.model
 
+    # --------------------------------------------------------------- evaluate
     def evaluate(self) -> Dict:
-        """Compute all metrics + diagnostics."""
-        # Predictions
-        y_pred_train = self.model.predict(self.X_train)
-        y_pred_val = self.model.predict(self.X_val)
-        y_pred_test = self.model.predict(self.X_test)
+        """R2, RMSE and MAE per split, in the target's own units, and a quality label."""
+        m: Dict = {}
+        for name, X, y in (("train", self.X_train, self.y_train),
+                           ("val", self.X_val, self.y_val),
+                           ("test", self.X_test, self.y_test)):
+            pred = self._to_target_scale(self.model.predict(X))
+            # R² is undefined when every row in the split has the same target value.
+            m[f"r2_{name}"] = r2_score(y, pred) if y.nunique() > 1 else float("nan")
+            m[f"rmse_{name}"] = float(np.sqrt(mean_squared_error(y, pred)))
+            m[f"mae_{name}"] = mean_absolute_error(y, pred)
+            if name == "test":
+                m["predictions_test"] = pred
 
-        # Metrics
-        metrics = {
-            'r2_train': r2_score(self.y_train, y_pred_train),
-            'r2_val': r2_score(self.y_val, y_pred_val),
-            'r2_test': r2_score(self.y_test, y_pred_test),
-            'rmse_train': np.sqrt(mean_squared_error(self.y_train, y_pred_train)),
-            'rmse_val': np.sqrt(mean_squared_error(self.y_val, y_pred_val)),
-            'rmse_test': np.sqrt(mean_squared_error(self.y_test, y_pred_test)),
-            'mae_train': mean_absolute_error(self.y_train, y_pred_train),
-            'mae_val': mean_absolute_error(self.y_val, y_pred_val),
-            'mae_test': mean_absolute_error(self.y_test, y_pred_test)
-        }
-
-        # Quality assessment
-        r2_gap = metrics['r2_train'] - metrics['r2_test']
-        if r2_gap > 0.15:
-            quality = "Overfitting"
-        elif metrics['r2_test'] < 0.3:
-            quality = "Weak Model"
-        elif metrics['r2_test'] >= 0.7:
-            quality = "Good Fit"
+        if np.isnan(m["r2_test"]) or np.isnan(m["r2_train"]):
+            m["quality"] = "Not Measurable"
+        elif m["r2_train"] - m["r2_test"] > 0.15:
+            m["quality"] = "Overfitting"
+        elif m["r2_test"] < 0.3:
+            m["quality"] = "Weak Model"
+        elif m["r2_test"] >= 0.7:
+            m["quality"] = "Good Fit"
         else:
-            quality = "Moderate Fit"
-
-        metrics['quality'] = quality
-        metrics['predictions_test'] = y_pred_test
-
-        self.results['metrics'] = metrics
-        return metrics
+            m["quality"] = "Moderate Fit"
+        m["n_test"] = len(self.y_test)
+        self.results["metrics"] = m
+        return m
 
     def get_model_warnings(self) -> List[str]:
-        """Return list of issues and recommendations."""
-        warnings = []
-        metrics = self.results['metrics']
+        """Issues the reader should know before trusting the factors."""
+        m = self.results["metrics"]
+        out = []
+        if m["n_test"] < MIN_TEST_ROWS:
+            out.append(f"Small test set: {m['n_test']} rows, so test R² can swing widely from one split to another")
+        if m["quality"] == "Not Measurable":
+            out.append("R² cannot be computed: every test or training row has the same target value")
+        if m["r2_train"] - m["r2_test"] > 0.15:
+            out.append(f"Overfitting: train R² {m['r2_train']:.3f} is well above test R² {m['r2_test']:.3f}. "
+                       f"Consider more data or fewer features")
+        if m["r2_test"] < 0.3:
+            out.append(f"Weak predictive power: test R² = {m['r2_test']:.3f}. "
+                       f"Consider other features, more data, or another model type")
 
-        r2_gap = metrics['r2_train'] - metrics['r2_test']
-        if r2_gap > 0.15:
-            warnings.append(f"Overfitting detected: Train R² ({metrics['r2_train']:.3f}) >> Test R² ({metrics['r2_test']:.3f})")
-            warnings.append("Consider: Reducing model complexity or adding more data")
+        # Residuals on the scale the model was trained on.
+        residuals = (self._to_model_scale(self.y_test).to_numpy()
+                     - self.model.predict(self.X_test))
+        skew = pd.Series(residuals).skew()
+        if abs(skew) > 1:
+            side = "positive" if skew > 0 else "negative"
+            out.append(f"Residuals show {side} skew: check for outliers or missing features")
+        sd = residuals.std()
+        if sd > 0:
+            big = int(np.sum(np.abs(residuals) > 3 * sd))
+            if big / len(residuals) > 0.02:
+                out.append(f"High prediction errors: {big} test rows ({big / len(residuals):.1%}) "
+                           f"miss by more than 3 standard deviations")
+        return out
 
-        if metrics['r2_test'] < 0.3:
-            warnings.append(f"Weak predictive power: Test R² = {metrics['r2_test']:.3f}")
-            warnings.append("Consider: Different features, more data, or different model type")
-
-        # Residual analysis
-        residuals = self.y_test.values - metrics['predictions_test']
-        residual_skew = pd.Series(residuals).skew()
-
-        if abs(residual_skew) > 1:
-            direction = "positive" if residual_skew > 0 else "negative"
-            warnings.append(f"Residuals show {direction} skew: Check for outliers or missing features")
-
-        outlier_std = np.std(residuals)
-        outlier_count = np.sum(np.abs(residuals) > 3 * outlier_std)
-        outlier_pct = outlier_count / len(residuals) * 100
-        if outlier_pct > 2:
-            warnings.append(f"High prediction errors: {outlier_count} outliers ({outlier_pct:.1f}%)")
-
-        return warnings
-
+    # ---------------------------------------------------------------- factors
     def get_top_factors(self, n: int = 5) -> List[Dict]:
-        """Extract top N factors from SHAP values."""
-        try:
-            # Compute SHAP values on test set
-            explainer = shap.TreeExplainer(self.model)
-            shap_values = explainer(self.X_test)
+        """Top n input columns by mean |SHAP| over all rows, with direction."""
+        if self._factors is not None:
+            return self._factors[:n]
 
-            # Calculate mean absolute SHAP value for each feature
-            mean_abs_shap = np.abs(shap_values.values).mean(axis=0)
-            feature_names = self.X_test.columns
+        contrib = self.model.predict(self.X, pred_contrib=True)[:, :-1]  # last column: expected value
+        col = {name: i for i, name in enumerate(self.X.columns)}
+        grouped = {f: contrib[:, [col[k] for k in keys]].sum(axis=1) for f, keys in self.groups.items()}
+        self.shap_grouped = grouped
 
-            # Sort by importance
-            indices = np.argsort(mean_abs_shap)[::-1][:n]
+        units = f"log({self.target_col} + 1)" if self.log_target else self.target_col
+        factors = []
+        for f, shap_f in sorted(grouped.items(), key=lambda kv: -np.abs(kv[1]).mean()):
+            impact = float(np.abs(shap_f).mean())
+            if impact == 0:
+                break  # the model never splits on this or any later column
+            direction, explanation = self._direction(f, shap_f)
+            factors.append({"name": f, "impact": impact, "units": units,
+                            "direction": direction, "explanation": explanation})
+        self._factors = factors
+        return factors[:n]
 
-            factors = []
-            for idx in indices:
-                feat_name = feature_names[idx]
-                impact = mean_abs_shap[idx]
+    def _direction(self, f: str, shap_f: np.ndarray):
+        if f in self.levels:
+            by_level = pd.Series(shap_f, index=self.X.index).groupby(self.levels[f])
+            stats = pd.DataFrame({"mean": by_level.mean(), "rows": by_level.size()})
+            stats = stats[stats["rows"] >= MIN_LEVEL_ROWS].sort_values("mean")
+            if len(stats) < 2 or stats["mean"].iloc[-1] == stats["mean"].iloc[0]:
+                return "no clear direction", f"{f} has no clear effect on predictions"
+            hi, lo = stats.index[-1], stats.index[0]
+            n_hi, n_lo = stats["rows"].iloc[-1], stats["rows"].iloc[0]
+            if len(stats) == 2:
+                return "varies by value", (f"Rows with {f} = {hi} ({n_hi} rows) get a higher average "
+                                           f"push than {f} = {lo} ({n_lo} rows)")
+            return "varies by value", (
+                f"Highest average push: {f} = {hi} ({stats['mean'].iloc[-1]:+,.3g}, {n_hi} rows); "
+                f"lowest: {f} = {lo} ({stats['mean'].iloc[0]:+,.3g}, {n_lo} rows)")
 
-                # Direction: does a higher feature value push the prediction up or down?
-                # The sign of the correlation between the feature and its SHAP values answers
-                # that. (The mean SHAP value does not: it is close to zero by construction.)
-                values = self.X_test[feat_name].astype(float).to_numpy()
-                col_shap = shap_values.values[:, idx]
-                corr = np.corrcoef(values, col_shap)[0, 1] if values.std() > 0 and col_shap.std() > 0 else 0.0
-                if corr > 0:
-                    direction, verb, more = "increases", "increase", "higher"
-                elif corr < 0:
-                    direction, verb, more = "decreases", "decrease", "lower"
-                else:
-                    direction = verb = more = None
+        values = self.X[self.groups[f][0]].to_numpy()
+        ok = ~np.isnan(values)
+        v, s = values[ok], shap_f[ok]
+        corr = np.corrcoef(v, s)[0, 1] if len(v) > 1 and v.std() > 0 and s.std() > 0 else 0.0
+        if corr == 0:
+            return "no clear direction", f"{f} has no clear one-way effect on predictions"
+        up = corr > 0
+        direction = "increases" if up else "decreases"
+        if set(np.unique(v)) <= {0.0, 1.0}:
+            return direction, f"Rows with {f} = 1 have {'higher' if up else 'lower'} predictions"
+        return direction, f"Higher {f} values {'increase' if up else 'decrease'} predictions"
 
-                # One-hot columns hold 0/1, so name the category instead of "higher values".
-                if direction is None:
-                    direction = "has no clear direction on"
-                    explanation = f"{feat_name} has no clear one-way effect on predictions"
-                elif set(np.unique(values)) <= {0.0, 1.0}:
-                    explanation = f"Rows with {feat_name} = 1 have {more} predictions"
-                else:
-                    explanation = f"Higher {feat_name} values {verb} predictions"
-
-                factors.append({
-                    'name': feat_name,
-                    'impact': float(impact),
-                    'direction': direction,
-                    'explanation': explanation
-                })
-
-            self.results['shap_values'] = shap_values
-            return factors
-
-        except Exception as e:
-            # Fallback to native feature importance
-            importance = self.model.feature_importances_
-            feature_names = self.X_test.columns
-            indices = np.argsort(importance)[::-1][:n]
-
-            factors = []
-            for idx in indices:
-                factors.append({
-                    'name': feature_names[idx],
-                    'impact': float(importance[idx]),
-                    'direction': 'affects',
-                    'explanation': f"{feature_names[idx]} is important for predictions"
-                })
-
-            return factors
-
-    def generate_plots(self) -> Dict[str, str]:
-        """Create actual vs predicted + SHAP summary plots."""
+    # ------------------------------------------------------------------ plots
+    def generate_plots(self, out_dir: Path) -> Dict[str, str]:
+        """Actual vs predicted (test set) and a SHAP strip plot of the top factors."""
         plots = {}
+        y = self.y_test.to_numpy()
+        pred = self.results["metrics"]["predictions_test"]
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.scatter(y, pred, s=18, color="#e85d04", alpha=0.6)
+        lo, hi = min(y.min(), pred.min()), max(y.max(), pred.max())
+        ax.plot([lo, hi], [lo, hi], color="#7a7a7a", linestyle="--", linewidth=1)
+        ax.set_xlabel(f"Actual {self.target_col}")
+        ax.set_ylabel(f"Predicted {self.target_col}")
+        ax.grid(color="#e8e8e8")
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        plots["scatter"] = str(out_dir / "actual_vs_predicted.png")
+        fig.savefig(plots["scatter"], dpi=150, bbox_inches="tight")
+        plt.close(fig)
 
-        # 1. Actual vs Predicted scatter plot
-        fig = go.Figure()
-
-        y_pred_test = self.results['metrics']['predictions_test']
-        y_test = self.y_test.values
-
-        fig.add_trace(go.Scatter(
-            x=y_test,
-            y=y_pred_test,
-            mode='markers',
-            marker=dict(color='#e85d04', size=8, opacity=0.6),
-            name='Predictions'
-        ))
-
-        # Perfect prediction line
-        min_val = min(y_test.min(), y_pred_test.min())
-        max_val = max(y_test.max(), y_pred_test.max())
-        fig.add_trace(go.Scatter(
-            x=[min_val, max_val],
-            y=[min_val, max_val],
-            mode='lines',
-            line=dict(color='#7a7a7a', dash='dash'),
-            name='Perfect Prediction'
-        ))
-
-        fig.update_layout(
-            paper_bgcolor='#ffffff',
-            plot_bgcolor='#ffffff',
-            xaxis_title="Actual",
-            yaxis_title="Predicted",
-            showlegend=False,
-            xaxis=dict(gridcolor='#e8e8e8'),
-            yaxis=dict(gridcolor='#e8e8e8'),
-            width=800,
-            height=500
-        )
-
-        scatter_path = Path(self.temp_dir) / "actual_vs_predicted.png"
-        fig.write_image(str(scatter_path))
-        plots['scatter'] = str(scatter_path)
-
-        # 2. SHAP summary plot
-        if 'shap_values' in self.results:
-            plt.figure(figsize=(10, 6))
-            shap.summary_plot(self.results['shap_values'], self.X_test, show=False)
-            plt.tight_layout()
-            shap_path = Path(self.temp_dir) / "shap_summary.png"
-            plt.savefig(str(shap_path), dpi=150, bbox_inches='tight')
-            plt.close()
-            plots['shap'] = str(shap_path)
-
+        factors = self.get_top_factors(10)
+        if factors:
+            plots["shap"] = str(out_dir / "shap_summary.png")
+            self._strip_plot(factors, plots["shap"])
         return plots
 
+    def _strip_plot(self, factors: List[Dict], path: str):
+        """One row per factor; each dot is a row's SHAP value, colored by the column's value."""
+        rng = np.random.default_rng(0)
+        cmap = plt.get_cmap("coolwarm")
+        fig, ax = plt.subplots(figsize=(9, 1 + 0.5 * len(factors)))
+        for row, factor in enumerate(reversed(factors)):
+            f = factor["name"]
+            x = self.shap_grouped[f]
+            yj = row + rng.uniform(-0.3, 0.3, len(x))
+            if f in self.levels:
+                ax.scatter(x, yj, s=8, color="#9a9a9a", alpha=0.6, linewidths=0)
+            else:
+                v = pd.Series(self.X[self.groups[f][0]].to_numpy())
+                rank = v.rank(pct=True).to_numpy()
+                missing = np.isnan(rank)
+                ax.scatter(x[missing], yj[missing], s=8, color="#d0d0d0", linewidths=0)
+                ax.scatter(x[~missing], yj[~missing], s=8, c=cmap(rank[~missing]), alpha=0.8, linewidths=0)
+        ax.axvline(0, color="#7a7a7a", linewidth=1)
+        ax.set_yticks(range(len(factors)))
+        ax.set_yticklabels([fa["name"] for fa in reversed(factors)])
+        ax.set_xlabel(f"SHAP value: push on the prediction, in {factors[0]['units']}")
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        bar = fig.colorbar(plt.cm.ScalarMappable(cmap=cmap), ax=ax, pad=0.01, aspect=30)
+        bar.set_ticks([0, 1])
+        bar.set_ticklabels(["low", "high"])
+        bar.set_label("Column value (grey: text column)")
+        fig.savefig(path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+    # ----------------------------------------------------------------- report
     def create_powerpoint(self, output_path: str):
-        """Generate 5-6 slide PowerPoint report."""
-        plots = self.generate_plots()
-        top_factors = self.get_top_factors(5)
-        warnings = self.get_model_warnings()
-
-        reporter = PowerPointReporter(
-            results=self.results,
-            plots=plots,
-            top_factors=top_factors,
-            warnings=warnings,
-            data_path=self.data_path,
-            target_col=self.target_col
-        )
-
-        reporter.save(output_path)
+        """Write the 5 to 6 slide report."""
+        with tempfile.TemporaryDirectory() as tmp:
+            reporter = PowerPointReporter(
+                results=self.results,
+                plots=self.generate_plots(Path(tmp)),
+                top_factors=self.get_top_factors(5),
+                warnings=self.get_model_warnings(),
+                data_path=self.data_path,
+                target_col=self.target_col,
+            )
+            reporter.save(output_path)
 
 
 class PowerPointReporter:
-    """Generate professional PowerPoint reports."""
+    """Build the slides."""
 
-    # Color scheme: orange accent on near-black text
-    COLOR_ACCENT = RGBColor(232, 93, 4)  # #e85d04
-    COLOR_TEXT = RGBColor(26, 26, 26)    # #1a1a1a
-    COLOR_SECONDARY = RGBColor(74, 74, 74)  # #4a4a4a
-    COLOR_MUTED = RGBColor(122, 122, 122)  # #7a7a7a
+    COLOR_ACCENT = RGBColor(232, 93, 4)      # #e85d04
+    COLOR_TEXT = RGBColor(26, 26, 26)        # #1a1a1a
+    COLOR_SECONDARY = RGBColor(74, 74, 74)   # #4a4a4a
+    COLOR_MUTED = RGBColor(122, 122, 122)    # #7a7a7a
 
     def __init__(self, results: Dict, plots: Dict, top_factors: List[Dict],
                  warnings: List[str], data_path: Path, target_col: str):
@@ -440,214 +401,124 @@ class PowerPointReporter:
         self.prs.slide_width = Inches(10)
         self.prs.slide_height = Inches(7.5)
 
-    def _add_title_slide(self, slide, title: str, subtitle: str = None):
-        """Add title to slide."""
-        title_box = slide.shapes.add_textbox(Inches(0.5), Inches(0.3), Inches(9), Inches(1))
-        title_frame = title_box.text_frame
-        title_frame.text = title
+    def _new_slide(self, title: str, subtitle: str):
+        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])  # blank
+        self._text(slide, title, 0.5, 0.3, 9, 0.9, size=32, bold=True, color=self.COLOR_TEXT)
+        self._text(slide, subtitle, 0.5, 1.2, 9, 0.5, size=16, color=self.COLOR_SECONDARY)
+        return slide
 
-        p = title_frame.paragraphs[0]
-        p.font.size = Pt(32)
-        p.font.bold = True
-        p.font.color.rgb = self.COLOR_TEXT
+    def _text(self, slide, text: str, left, top, width, height, size=14, bold=False, color=None):
+        frame = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height)).text_frame
+        frame.word_wrap = True
+        frame.text = text
+        for p in frame.paragraphs:
+            p.font.size = Pt(size)
+            p.font.bold = bold
+            p.font.color.rgb = color or self.COLOR_SECONDARY
+        return frame
 
-        if subtitle:
-            subtitle_box = slide.shapes.add_textbox(Inches(0.5), Inches(1.2), Inches(9), Inches(0.5))
-            subtitle_frame = subtitle_box.text_frame
-            subtitle_frame.text = subtitle
-
-            p = subtitle_frame.paragraphs[0]
-            p.font.size = Pt(16)
-            p.font.color.rgb = self.COLOR_SECONDARY
+    def _picture(self, slide, path: str, left, top, max_width, max_height):
+        """Add an image scaled to fit the box, centered horizontally in it."""
+        with Image.open(path) as img:
+            w, h = img.size
+        scale = min(max_width / w, max_height / h)
+        width, height = w * scale, h * scale
+        slide.shapes.add_picture(path, Inches(left + (max_width - width) / 2), Inches(top),
+                                 Inches(width), Inches(height))
+        return top + height
 
     def create_slide_1_summary(self):
-        """Executive summary slide."""
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])  # Blank layout
-
-        self._add_title_slide(slide, "Regression Analysis", "Executive Summary")
-
-        # Key metrics
-        metrics = self.results['metrics']
-
-        content_text = f"""Dataset: {self.data_path.name}
-Target: {self.target_col}
-Rows: {self.results['final_rows']:,}
-Features: {self.results.get('n_features', len(self.top_factors))}
-
-Model Performance (Test Set)
-R² Score: {metrics['r2_test']:.3f}
-Quality: {metrics['quality']}
-
-Top Factor: {self.top_factors[0]['name']}
-Impact: {self.top_factors[0]['explanation']}
-
-Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}
-"""
-
-        text_box = slide.shapes.add_textbox(Inches(0.5), Inches(2.2), Inches(9), Inches(4.5))
-        text_frame = text_box.text_frame
-        text_frame.word_wrap = True
-        text_frame.text = content_text
-
-        for paragraph in text_frame.paragraphs:
-            paragraph.font.size = Pt(14)
-            paragraph.font.color.rgb = self.COLOR_SECONDARY
+        m = self.results["metrics"]
+        slide = self._new_slide("Regression Analysis", "Executive Summary")
+        if self.top_factors:
+            top = self.top_factors[0]
+            top_text = f"Top factor: {top['name']}\n{top['explanation']}"
+        else:
+            top_text = "Top factor: none. The model found no column that moves its predictions."
+        self._text(slide, (
+            f"Dataset: {self.data_path.name}\n"
+            f"Target: {self.target_col}\n"
+            f"Rows used: {self.results['final_rows']:,}\n"
+            f"Input columns: {self.results['n_features']}\n\n"
+            f"Model performance (test set, {m['n_test']} rows)\n"
+            f"R²: {fmt_r2(m['r2_test'])}\n"
+            f"Quality: {m['quality']}\n\n"
+            f"{top_text}\n\n"
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        ), 0.5, 2.1, 9, 4.8)
 
     def create_slide_2_metrics(self):
-        """Model performance table."""
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
-
-        self._add_title_slide(slide, "Model Performance", "Train / Validation / Test Metrics")
-
-        # Create table: 4 rows x 4 cols (header + 3 metrics)
-        metrics = self.results['metrics']
-
-        rows = 4
-        cols = 4
-        left = Inches(1)
-        top = Inches(2.5)
-        width = Inches(8)
-        height = Inches(2.5)
-
-        table = slide.shapes.add_table(rows, cols, left, top, width, height).table
-
-        # Header row
-        headers = ['Metric', 'Train', 'Validation', 'Test']
-        for i, header in enumerate(headers):
-            cell = table.cell(0, i)
-            cell.text = header
-            cell.text_frame.paragraphs[0].font.bold = True
-            cell.text_frame.paragraphs[0].font.size = Pt(12)
-            cell.fill.solid()
-            cell.fill.fore_color.rgb = RGBColor(240, 240, 240)
-
-        # Data rows
-        data = [
-            ['R²', f"{metrics['r2_train']:.3f}", f"{metrics['r2_val']:.3f}", f"{metrics['r2_test']:.3f}"],
-            ['RMSE', f"{metrics['rmse_train']:,.2f}", f"{metrics['rmse_val']:,.2f}", f"{metrics['rmse_test']:,.2f}"],
-            ['MAE', f"{metrics['mae_train']:,.2f}", f"{metrics['mae_val']:,.2f}", f"{metrics['mae_test']:,.2f}"]
+        m = self.results["metrics"]
+        slide = self._new_slide("Model Performance",
+                                f"Train / validation / test. RMSE and MAE in units of {self.target_col}")
+        table = slide.shapes.add_table(4, 4, Inches(1), Inches(2.1), Inches(8), Inches(2)).table
+        rows = [
+            ["Metric", "Train", "Validation", "Test"],
+            ["R²"] + [fmt_r2(m[f"r2_{s}"]) for s in ("train", "val", "test")],
+            ["RMSE"] + [f"{m[f'rmse_{s}']:,.2f}" for s in ("train", "val", "test")],
+            ["MAE"] + [f"{m[f'mae_{s}']:,.2f}" for s in ("train", "val", "test")],
         ]
-
-        for i, row_data in enumerate(data, start=1):
-            for j, value in enumerate(row_data):
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
                 cell = table.cell(i, j)
                 cell.text = value
-                cell.text_frame.paragraphs[0].font.size = Pt(11)
-
-        # Quality indicator
-        quality_box = slide.shapes.add_textbox(Inches(1), Inches(5.3), Inches(8), Inches(0.8))
-        quality_frame = quality_box.text_frame
-        quality_frame.text = f"Quality: {metrics['quality']}"
-        quality_frame.paragraphs[0].font.size = Pt(16)
-        quality_frame.paragraphs[0].font.bold = True
-        quality_frame.paragraphs[0].font.color.rgb = self.COLOR_ACCENT
-
-        # Preprocessing applied
-        if self.results.get('preprocessing_log'):
-            prep_box = slide.shapes.add_textbox(Inches(1), Inches(6.2), Inches(8), Inches(1))
-            prep_frame = prep_box.text_frame
-            prep_frame.text = "Preprocessing: " + "; ".join(self.results['preprocessing_log'][:3])
-            prep_frame.paragraphs[0].font.size = Pt(10)
-            prep_frame.paragraphs[0].font.color.rgb = self.COLOR_MUTED
+                p = cell.text_frame.paragraphs[0]
+                p.font.size = Pt(12 if i == 0 else 11)
+                p.font.bold = i == 0
+                if i == 0:
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = RGBColor(240, 240, 240)
+                    p.font.color.rgb = self.COLOR_TEXT
+        self._text(slide, f"Quality: {m['quality']}", 1, 4.35, 8, 0.6, size=16, bold=True,
+                   color=self.COLOR_ACCENT)
+        log = self.results.get("preprocessing_log") or ["No preprocessing needed"]
+        log = log + ["Rows were split at random. If rows are ordered in time or repeat the same "
+                     "person or item, test R² is optimistic"]
+        self._text(slide, "Preprocessing and limits:\n" + "\n".join(f"• {line}" for line in log),
+                   1, 5.0, 8, 2.2, size=10, color=self.COLOR_MUTED)
 
     def create_slide_3_factors(self):
-        """Top 5 key factors with explanations."""
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
-
-        self._add_title_slide(slide, "Top 5 Key Factors", "What drives the predictions?")
-
-        # List factors
-        y_position = 2.5
-        for i, factor in enumerate(self.top_factors, start=1):
-            factor_box = slide.shapes.add_textbox(Inches(1), Inches(y_position), Inches(8), Inches(0.8))
-            factor_frame = factor_box.text_frame
-            factor_frame.word_wrap = True
-
-            # Factor name and impact
-            p = factor_frame.paragraphs[0]
-            p.text = f"{i}. {factor['name']}"
-            p.font.size = Pt(14)
-            p.font.bold = True
-            p.font.color.rgb = self.COLOR_TEXT
-
-            # Explanation
-            p_explain = factor_frame.add_paragraph()
-            p_explain.text = f"   {factor['explanation']} (Impact: {factor['impact']:.3f})"
-            p_explain.font.size = Pt(11)
-            p_explain.font.color.rgb = self.COLOR_SECONDARY
-
-            y_position += 0.9
+        slide = self._new_slide("Top Key Factors", "What the model relies on (association, not cause)")
+        if not self.top_factors:
+            self._text(slide, "No column moves the model's predictions.", 1, 2.2, 8, 1)
+            return
+        units = self.top_factors[0]["units"]
+        for i, factor in enumerate(self.top_factors):
+            frame = self._text(slide, f"{i + 1}. {factor['name']}", 1, 2.0 + 0.9 * i, 8, 0.8,
+                               size=14, bold=True, color=self.COLOR_TEXT)
+            p = frame.add_paragraph()
+            p.text = f"   {factor['explanation']} (impact: {fmt_impact(factor['impact'])})"
+            p.font.size = Pt(11)
+            p.font.color.rgb = self.COLOR_SECONDARY
+        self._text(slide, f"Impact: average size of the column's push on a prediction, in {units}.",
+                   1, 6.6, 8, 0.5, size=10, color=self.COLOR_MUTED)
 
     def create_slide_4_predictions(self):
-        """Actual vs predicted scatter plot."""
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
-
-        self._add_title_slide(slide, "Prediction Accuracy", "Actual vs Predicted Values")
-
-        if 'scatter' in self.plots:
-            slide.shapes.add_picture(
-                self.plots['scatter'],
-                Inches(1),
-                Inches(2),
-                width=Inches(8)
-            )
-
-            # Caption
-            caption_box = slide.shapes.add_textbox(Inches(1), Inches(6.8), Inches(8), Inches(0.5))
-            caption_frame = caption_box.text_frame
-            caption_frame.text = "Points closer to the diagonal line indicate better predictions"
-            caption_frame.paragraphs[0].font.size = Pt(10)
-            caption_frame.paragraphs[0].font.color.rgb = self.COLOR_MUTED
+        slide = self._new_slide("Prediction Accuracy", "Actual vs predicted, test set")
+        bottom = self._picture(slide, self.plots["scatter"], 0.5, 1.9, 9, 4.7)
+        self._text(slide, "Points on the dashed line are perfect predictions.",
+                   1, bottom + 0.1, 8, 0.4, size=10, color=self.COLOR_MUTED)
 
     def create_slide_5_shap(self):
-        """SHAP feature importance."""
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
-
-        self._add_title_slide(slide, "Feature Importance (SHAP)", "Color-coded impact visualization")
-
-        if 'shap' in self.plots:
-            slide.shapes.add_picture(
-                self.plots['shap'],
-                Inches(0.5),
-                Inches(2),
-                width=Inches(9)
-            )
-
-            # Interpretation guide
-            guide_box = slide.shapes.add_textbox(Inches(0.5), Inches(6.5), Inches(9), Inches(0.8))
-            guide_frame = guide_box.text_frame
-            guide_frame.word_wrap = True
-            guide_frame.text = "Red = High feature value | Blue = Low feature value | Right = Increases prediction | Left = Decreases prediction"
-            guide_frame.paragraphs[0].font.size = Pt(9)
-            guide_frame.paragraphs[0].font.color.rgb = self.COLOR_MUTED
+        if "shap" not in self.plots:
+            return
+        slide = self._new_slide("Factor Detail (SHAP)", "How each row's value pushes its prediction")
+        bottom = self._picture(slide, self.plots["shap"], 0.5, 1.9, 9, 4.6)
+        self._text(slide, "Each dot is one row. Right of the line raises the prediction, left lowers it. "
+                          "Red = high value of the column, blue = low.",
+                   0.5, bottom + 0.1, 9, 0.6, size=10, color=self.COLOR_MUTED)
 
     def create_slide_6_recommendations(self):
-        """Conditional warnings/recommendations."""
         if not self.warnings:
-            return  # Skip if no warnings
-
-        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
-
-        self._add_title_slide(slide, "Recommendations", "Suggested next steps")
-
-        y_position = 2.5
-        for warning in self.warnings:
-            warn_box = slide.shapes.add_textbox(Inches(1), Inches(y_position), Inches(8), Inches(0.7))
-            warn_frame = warn_box.text_frame
-            warn_frame.word_wrap = True
-            warn_frame.text = f"• {warning}"
-            warn_frame.paragraphs[0].font.size = Pt(12)
-            warn_frame.paragraphs[0].font.color.rgb = self.COLOR_SECONDARY
-
-            y_position += 0.8
+            return
+        slide = self._new_slide("Recommendations", "Read these before trusting the factors")
+        self._text(slide, "\n".join(f"• {w}" for w in self.warnings), 1, 2.1, 8, 5, size=12)
 
     def save(self, path: str):
-        """Generate all slides and save PowerPoint."""
         self.create_slide_1_summary()
         self.create_slide_2_metrics()
         self.create_slide_3_factors()
         self.create_slide_4_predictions()
         self.create_slide_5_shap()
         self.create_slide_6_recommendations()
-
         self.prs.save(path)

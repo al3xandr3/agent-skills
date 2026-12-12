@@ -1,155 +1,125 @@
 """
-Non-interactive Auto-Regression Runner
-Used by Claude to run analysis programmatically
+Run the regression drivers analysis without prompts.
+
+    python run_auto.py DATA                         list the columns and candidate targets
+    python run_auto.py DATA TARGET                  use every other column as a feature
+    python run_auto.py DATA TARGET a,b,c            use only these features
+    python run_auto.py DATA TARGET --exclude id,x   use every other column except these
 """
+import argparse
 import sys
 from pathlib import Path
-from pipeline import RegressionPipeline
+
+from pipeline import RegressionPipeline, fmt_impact, fmt_r2, looks_like_row_id
 
 
-def run_regression(data_path: str, target: str = None, features: list = None):
-    """
-    Run regression analysis with optional pre-specified parameters.
+def split_names(text):
+    return [n.strip() for n in text.split(",") if n.strip()] if text else []
 
-    Args:
-        data_path: Path to CSV/TSV file
-        target: Target column name (if None, will return suggestions)
-        features: List of feature columns (if None, will use all except target)
 
-    Returns:
-        dict: Results including metrics, factors, and output path
-    """
+def heading(title):
+    print(f"\n{'=' * 60}\n{title}\n{'=' * 60}")
+
+
+def run_regression(data_path, target=None, features=None, exclude=None, out=None):
+    output_path = Path(out) if out else Path(data_path).with_name(f"{Path(data_path).stem}_regression_report.pptx")
+    if output_path.suffix.lower() != ".pptx":
+        raise ValueError(f"--out must end in .pptx: {output_path}")
     pipeline = RegressionPipeline(data_path)
 
-    # Load and validate
-    print("="*60)
-    print("STEP 1: Loading Data")
-    print("="*60)
+    heading("STEP 1: Loading Data")
     info = pipeline.load_and_validate()
-
-    print(f"\nDataset: {Path(data_path).name}")
+    data = pipeline.data
+    print(f"Dataset: {Path(data_path).name}")
     print(f"- Rows: {info['rows']:,}")
     print(f"- Columns: {info['columns']}")
-    print(f"- Missing values: {info['missing']}")
+    print(f"- Missing values: {info['missing']:,}")
 
-    # If no target specified, show suggestions and return
     if target is None:
-        print(f"\nTop suggested target columns:")
-        for i, (col, var) in enumerate(info['suggested_targets'], 1):
-            print(f"  {i}. {col} (variance: {var:.2e})")
+        print("\nCandidate targets (numeric, 3+ distinct values, not a row ID):")
+        for col in info["candidate_targets"]:
+            print(f"  - {col}")
+        print("\nAll columns:")
+        for col in data.columns:
+            note = " (looks like a row ID)" if looks_like_row_id(data[col]) else ""
+            print(f"  - {col} ({data[col].dtype}, {data[col].nunique():,} distinct){note}")
+        print("\nRe-run with a target column.")
+        return {"status": "need_input", "info": info, "columns": list(data.columns)}
 
-        print(f"\nAvailable columns:")
-        for col in pipeline.data.columns:
-            dtype = pipeline.data[col].dtype
-            nunique = pipeline.data[col].nunique()
-            print(f"  - {col} ({dtype}, {nunique} unique values)")
-
-        return {
-            'status': 'need_input',
-            'info': info,
-            'columns': list(pipeline.data.columns),
-            'suggested_targets': info['suggested_targets']
-        }
-
-    # Validate target
-    if target not in pipeline.data.columns:
-        raise ValueError(f"Target column '{target}' not found in dataset.")
-
-    # Set features
+    if features is not None and exclude:
+        raise ValueError("Give a feature list or --exclude, not both.")
+    unknown = [c for c in [target, *(features or []), *(exclude or [])] if c not in data.columns]
+    if unknown:
+        raise ValueError(f"Columns not found: {', '.join(unknown)}")
     if features is None:
-        features = [col for col in pipeline.data.columns if col != target]
+        features = [c for c in data.columns if c != target and c not in (exclude or [])]
 
-    print(f"\n{'='*60}")
-    print(f"STEP 2: Configuration")
-    print(f"{'='*60}")
+    heading("STEP 2: Configuration")
     print(f"Target: {target}")
     print(f"Features: {', '.join(features)}")
 
-    # Preprocessing
-    print(f"\n{'='*60}")
-    print(f"STEP 3: Preprocessing")
-    print(f"{'='*60}")
-    data = pipeline.auto_preprocess(target, features)
+    heading("STEP 3: Preprocessing")
+    pipeline.auto_preprocess(target, features)
 
-    if pipeline.results['preprocessing_log']:
-        for log in pipeline.results['preprocessing_log']:
-            print(f"  - {log}")
+    heading("STEP 4: Training Model")
+    pipeline.train_model()
+    for line in pipeline.results["preprocessing_log"]:
+        print(f"  - {line}")
+    print(f"Rows used: {pipeline.results['final_rows']:,}")
 
-    print(f"\nFinal dataset: {pipeline.results['final_rows']:,} rows")
+    heading("STEP 5: Evaluation")
+    m = pipeline.evaluate()
+    print(f"Test rows: {m['n_test']}")
+    print(f"R2 train / val / test: {fmt_r2(m['r2_train'])} / {fmt_r2(m['r2_val'])} / {fmt_r2(m['r2_test'])}")
+    print(f"Test RMSE: {m['rmse_test']:,.2f}   Test MAE: {m['mae_test']:,.2f}")
+    print(f"Quality: {m['quality']}")
+    warnings = pipeline.get_model_warnings()
+    for w in warnings:
+        print(f"  ! {w.replace('R²', 'R2')}")
+    print("  ! Rows were split at random: for time-ordered or repeated-entity data, test R2 is optimistic.")
 
-    # Train
-    print(f"\n{'='*60}")
-    print(f"STEP 4: Training Model")
-    print(f"{'='*60}")
-    model = pipeline.train_model()
-    print("  [OK] Model trained!")
+    heading("STEP 6: Key Factors")
+    factors = pipeline.get_top_factors(5)
+    if not factors:
+        print("No column moves the model's predictions.")
+    else:
+        print(f"Impact = mean |SHAP| over all {pipeline.results['final_rows']:,} rows, in {factors[0]['units']}")
+    for i, f in enumerate(factors, 1):
+        print(f"  {i}. {f['name']} (impact: {fmt_impact(f['impact'])})")
+        print(f"     {f['explanation']}")
 
-    # Evaluate
-    print(f"\n{'='*60}")
-    print(f"STEP 5: Evaluation")
-    print(f"{'='*60}")
-    metrics = pipeline.evaluate()
-
-    print(f"\nMetrics:")
-    print(f"  Test R2: {metrics['r2_test']:.3f}")
-    print(f"  Quality: {metrics['quality']}")
-
-    # Key factors
-    print(f"\n{'='*60}")
-    print(f"STEP 6: Key Factors")
-    print(f"{'='*60}")
-    top_factors = pipeline.get_top_factors(5)
-
-    print(f"\nTop 5 Factors:")
-    for i, factor in enumerate(top_factors, 1):
-        print(f"  {i}. {factor['name']} (Impact: {factor['impact']:.3f})")
-        print(f"     {factor['explanation']}")
-
-    # Generate report
-    print(f"\n{'='*60}")
-    print(f"STEP 7: Generating Report")
-    print(f"{'='*60}")
-
-    output_filename = f"{Path(data_path).stem}_regression_report.pptx"
-    output_path = Path(data_path).parent / output_filename
-
+    heading("STEP 7: Generating Report")
     pipeline.create_powerpoint(str(output_path))
-    print(f"  [OK] Report saved: {output_path}")
+    print(f"Report saved: {output_path}")
 
-    # Final summary
-    print(f"\n{'='*60}")
-    print(f"ANALYSIS COMPLETE!")
-    print(f"{'='*60}")
-    print(f"\nDataset: {Path(data_path).name}")
-    print(f"Target: {target}")
-    print(f"Test R2: {metrics['r2_test']:.3f} ({metrics['quality']})")
-    print(f"\nTop 3 Factors:")
-    for i, factor in enumerate(top_factors[:3], 1):
-        print(f"  {i}. {factor['name']} - {factor['direction']} predictions")
-    print(f"\nReport: {output_path.name}")
-    print(f"{'='*60}\n")
+    heading("ANALYSIS COMPLETE!")
+    print(f"Target: {target}   Rows: {pipeline.results['final_rows']:,}")
+    print(f"Test R2: {fmt_r2(m['r2_test'])} ({m['quality']})")
+    print("Top factors:")
+    for i, f in enumerate(factors[:3], 1):
+        print(f"  {i}. {f['name']}: {f['explanation']}")
+    print(f"Report: {output_path}")
 
-    return {
-        'status': 'success',
-        'metrics': metrics,
-        'top_factors': top_factors,
-        'output_path': str(output_path),
-        'target': target,
-        'features': features
-    }
+    return {"status": "success", "metrics": m, "top_factors": factors, "warnings": warnings,
+            "output_path": str(output_path), "target": target, "features": features}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="What drives a numeric column in a CSV/TSV file?")
+    parser.add_argument("data", help="CSV or TSV file")
+    parser.add_argument("target", nargs="?", help="numeric column to explain; omit to list columns")
+    parser.add_argument("features", nargs="?", help="comma-separated feature columns (default: all others)")
+    parser.add_argument("--exclude", help="comma-separated columns to leave out")
+    parser.add_argument("--out", help="report path (default: <data>_regression_report.pptx next to the data)")
+    args = parser.parse_args()
+    try:
+        run_regression(args.data, args.target,
+                       split_names(args.features) if args.features else None,
+                       split_names(args.exclude), args.out)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python run_auto.py <data_path> [target] [feature1,feature2,...]")
-        sys.exit(1)
-
-    data_path = sys.argv[1]
-    target = sys.argv[2] if len(sys.argv) > 2 else None
-    features = sys.argv[3].split(',') if len(sys.argv) > 3 else None
-
-    result = run_regression(data_path, target, features)
-
-    if result['status'] == 'need_input':
-        print("\nPlease re-run with target column specified.")
-        sys.exit(0)
+    main()

@@ -160,7 +160,7 @@ Text, a file or a Markdown note to a WAV, on your own CPU with Gradium's open Ph
 |---|---|
 | technical-writing, explain-formats, explain-the-number | nothing |
 | text-density | Python 3 (standard library) |
-| regression-drivers-report | Python 3.11+, uv or pip; installs LightGBM, SHAP, python-pptx and friends |
+| regression-drivers-report | Python 3.11+, uv or pip; installs LightGBM, matplotlib, python-pptx and friends |
 | text-to-speech | Python 3.9+ and Gradium's `ptts`; the skill installs it on Windows, or `brew install gradium-ai/tap/ptts` |
 | explain-formats (video only) | Manim and ffmpeg; the agent asks before installing |
 
