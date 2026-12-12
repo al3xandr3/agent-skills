@@ -25,6 +25,9 @@ def run_regression(data_path, target=None, features=None, exclude=None, out=None
     output_path = Path(out) if out else Path(data_path).with_name(f"{Path(data_path).stem}_regression_report.pptx")
     if output_path.suffix.lower() != ".pptx":
         raise ValueError(f"--out must end in .pptx: {output_path}")
+    # A .pptx name can still be a symlink or hard link to the data file.
+    if output_path.exists() and Path(data_path).exists() and output_path.samefile(data_path):
+        raise ValueError(f"--out points at the data file itself: {output_path}")
     pipeline = RegressionPipeline(data_path)
 
     heading("STEP 1: Loading Data")
