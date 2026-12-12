@@ -1,0 +1,3 @@
+Adapted from https://github.com/cursor/plugins/blob/9e278fe4d4ecd8bfe98b1b79bf4be662efb338cc/pstack/skills/technical-writing/SKILL.md (MIT, see LICENSE in this folder).
+
+Local changes: description rewritten as an auto-invoke trigger; `disable-model-invocation` removed; data-science examples for each Diátaxis mode; "engineer" generalized to "reader"; dropped tab indentation and product-UI-string rules; added number-sourcing rule that points to `explain-the-number`; added source-verification rule (placeholders for unknowns, no invented destructive steps); `unslop` made optional, so the skill works when it is not installed.

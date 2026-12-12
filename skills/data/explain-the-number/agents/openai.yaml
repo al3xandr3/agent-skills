@@ -1,0 +1,3 @@
+interface:
+  display_name: "Explain the Number"
+  short_description: "Rule out what else a number measures"

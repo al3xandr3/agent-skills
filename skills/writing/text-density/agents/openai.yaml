@@ -1,0 +1,3 @@
+interface:
+  display_name: "Text Density"
+  short_description: "How many ideas a text really holds"

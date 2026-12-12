@@ -1,0 +1,3 @@
+interface:
+  display_name: "Text to Speech"
+  short_description: "Local, offline WAV narration"

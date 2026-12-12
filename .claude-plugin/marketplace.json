@@ -1,0 +1,23 @@
+{
+  "name": "al3xandr3",
+  "owner": {
+    "name": "al3xandr3",
+    "url": "https://github.com/al3xandr3"
+  },
+  "metadata": {
+    "description": "al3xandr3's agent skills, as an installable plugin."
+  },
+  "plugins": [
+    {
+      "name": "al3xandr3-skills",
+      "source": "./",
+      "description": "Agent skills for clear writing, honest numbers and local audio.",
+      "category": "productivity",
+      "keywords": [
+        "writing",
+        "data-analysis",
+        "text-to-speech"
+      ]
+    }
+  ]
+}

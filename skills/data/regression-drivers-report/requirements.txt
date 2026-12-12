@@ -1,0 +1,36 @@
+# Auto-Regression Skill Requirements
+# Python 3.12+ compatible
+
+# Core data processing
+pandas>=3.0.0
+numpy>=2.0.0
+
+# Machine learning
+scikit-learn>=1.8.0
+lightgbm>=4.6.0
+
+# Model interpretation
+shap>=0.50.0
+
+# Visualization
+matplotlib>=3.10.0
+plotly>=6.5.0
+kaleido>=1.2.0
+
+# PowerPoint generation
+python-pptx>=1.0.0
+XlsxWriter>=3.2.0
+lxml>=6.0.0
+
+# SHAP dependencies (auto-installed with shap>=0.50)
+# numba>=0.63.0b1
+# llvmlite>=0.46.0b1
+# slicer==0.0.8
+# cloudpickle
+# tqdm
+
+# Notes:
+# - SHAP 0.50+ is required for Python 3.12+ compatibility
+# - Earlier SHAP versions (0.46.0) require numba 0.53.1 which only supports Python <3.10
+# - Use 'python -m pip install --user -r requirements.txt' if uv is not available
+# - Use 'uv pip install -r requirements.txt' for faster installation (recommended)
