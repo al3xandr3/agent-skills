@@ -33,11 +33,14 @@ copilot plugin install al3xandr3-skills@al3xandr3
 <details>
 <summary><strong>Any other agent</strong> (skills.sh, manual updates)</summary>
 
+Needs Node.js 22.20 or later. Run it from your project folder: skills install into the current project by default. Add `-g` to install them for every project.
+
 ```bash
-npx skills@latest add al3xandr3/agent-skills
+npx skills@latest add al3xandr3/agent-skills       # this project
+npx skills@latest add al3xandr3/agent-skills -g    # every project
 ```
 
-Update with `npx skills update`.
+Update with `npx skills update`. The skills CLI sends anonymous usage data; set `DISABLE_TELEMETRY=1` to turn it off.
 
 </details>
 
@@ -62,7 +65,8 @@ Ask in plain words. Each skill's description tells the agent when to reach for i
 | Installed with | Type |
 |---|---|
 | Claude Code plugin | `/al3xandr3-skills:text-to-speech` |
-| skills.sh or a clone | `/text-to-speech` |
+| skills.sh or a clone, in Claude Code | `/text-to-speech` |
+| Codex | `$text-to-speech`, or pick it from `/skills` |
 | omp | `/skill:text-to-speech` |
 
 ## The skills

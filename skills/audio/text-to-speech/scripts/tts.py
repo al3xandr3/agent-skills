@@ -1,7 +1,7 @@
 """tts: text to speech on the CPU with Gradium's Phonon model, through the `ptts` command.
 
     python tts.py "Text to speak"         speak a string
-    python tts.py -f notes.md             speak a text or Markdown file (any length)
+    python tts.py -f notes.md             speak a text or Markdown file (up to the 4 GiB WAV limit, about 24.8 hours)
     cat notes.txt | python tts.py         speak piped text
     python tts.py --list-voices           English voices
     python tts.py --check                 show which ptts, model and output folder would be used
@@ -13,10 +13,19 @@ chunk by chunk and joined into one 24 kHz mono 16-bit WAV. The output path is pr
 Standard library only.
 
 Environment:
-    PTTS        full path to the ptts executable (default: `ptts` on PATH, then the install-ptts.ps1 folder)
+    PTTS        absolute path to the ptts executable; a relative path is rejected (default: ptts.exe on
+                Windows, ptts elsewhere, in an absolute PATH folder, then the install-ptts.ps1 folder under
+                an absolute %LOCALAPPDATA%; never the current folder)
     TTS_MODEL   31m (default, open), 40m (gated, needs a Hugging Face login), a local model folder or hf:// URI
     TTS_VOICE   catalog voice name (default Easton)
     TTS_OUT     folder for output files (default: the current folder)
+    HF_HUB_OFFLINE=1  passed to ptts: load the model and voices only from the Hugging Face cache, with no
+                network request (ptts otherwise asks the Hub for the model's file list on every run)
+    TTS_PTTS_LOG=1  show ptts's own output and info-level log while rendering. That log includes the
+                normalized text, so the text appears in the terminal; use it only to debug a failure.
+
+The text is handed to the local ptts process. Its log level is set to warn and its output is not shown;
+on a failure only the exit code is printed, so error output never repeats the text.
 """
 
 from __future__ import annotations
@@ -24,7 +33,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,24 +50,39 @@ DEFAULT_MODEL = os.environ.get("TTS_MODEL", "31m")
 DEFAULT_VOICE = os.environ.get("TTS_VOICE", "Easton")
 OUT_DIR = Path(os.environ.get("TTS_OUT", "."))
 # Chunk WAVs live in a per-user app folder, not the system temp folder: temp cleaners can delete
-# a long render's chunks while it is still running.
-if sys.platform == "win32":
-    WORK_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "tts-phonon" / "work"
-else:
-    WORK_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tts-phonon" / "work"
+# a long render's chunks while it is still running. An empty or relative LOCALAPPDATA / XDG_CACHE_HOME
+# is ignored, so the folder never depends on the current folder.
+_base_var, _base_default = (("LOCALAPPDATA", Path.home() / "AppData" / "Local") if sys.platform == "win32"
+                            else ("XDG_CACHE_HOME", Path.home() / ".cache"))
+_base = os.environ.get(_base_var, "")
+WORK_DIR = (Path(_base) if os.path.isabs(_base) else _base_default) / "tts-phonon" / "work"
 CHUNK_CHARS = 10_000
 CHUNK_GAP_S = 0.5
+# The RIFF header stores sizes as 32-bit unsigned numbers; the data chunk header and RIFF fields take 36 bytes.
+WAV_MAX_DATA = 0xFFFFFFFF - 36
 
 
 def find_ptts() -> Path | None:
-    """PTTS env var, then ptts on PATH, then the default install-ptts.ps1 location."""
+    """PTTS env var, then ptts in an absolute PATH folder, then the default install-ptts.ps1 location.
+
+    Not shutil.which: on Windows it searches the current folder first and accepts .cmd/.bat scripts.
+    """
     if os.environ.get("PTTS"):
-        return Path(os.environ["PTTS"])
-    on_path = shutil.which("ptts")
-    if on_path:
-        return Path(on_path)
-    if sys.platform == "win32":
-        default = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "ptts" / "ptts.exe"
+        explicit = Path(os.environ["PTTS"])
+        if not explicit.is_absolute():
+            raise SystemExit(f"error: PTTS must be an absolute path, got {explicit}")
+        return explicit
+    name = "ptts.exe" if sys.platform == "win32" else "ptts"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if not folder or not os.path.isabs(folder):
+            continue  # empty, "." and other relative entries mean the current folder
+        candidate = Path(folder) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    local = os.environ.get("LOCALAPPDATA", "")
+    if sys.platform == "win32" and os.path.isabs(local):
+        default = Path(local) / "Programs" / "ptts" / "ptts.exe"
         if default.is_file():
             return default
     return None
@@ -114,13 +137,26 @@ def ptts_cmd(ptts: Path, args, text: str, wav: Path) -> list[str]:
     return cmd + ["--", text]
 
 
-def output_path(args, stem: str | None) -> Path:
-    if args.output:
-        return Path(args.output)
+def reserve_output(stem: str | None) -> Path:
+    """Create a new, empty default output file, so two runs never pick the same name."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = OUT_DIR / f"{stem or 'tts'}.wav"
-    return path if stem and not path.exists() else OUT_DIR / f"{stem or 'tts'}-{stamp}.wav"
+    names = [f"{stem}.wav"] if stem else []
+    names += [f"{stem or 'tts'}-{stamp}.wav"] + [f"{stem or 'tts'}-{stamp}-{n}.wav" for n in range(2, 1000)]
+    for name in names:
+        path = OUT_DIR / name
+        try:
+            with open(path, "xb"):
+                return path
+        except FileExistsError:
+            continue
+    raise SystemExit(f"error: no free output name for {names[1]} in {OUT_DIR.resolve()}; pass -o")
+
+
+def ptts_error(run: subprocess.CompletedProcess, chunk: int) -> str:
+    """Only ptts's exit code: its output can quote the text, so none of it is shown."""
+    return (f"error: ptts failed on chunk {chunk} (exit code {run.returncode}). To see ptts's log, rerun with "
+            "TTS_PTTS_LOG=1; that log includes the text being spoken.")
 
 
 def play(path: Path) -> None:
@@ -131,6 +167,8 @@ def play(path: Path) -> None:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="tts.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("text", nargs="*", help="text to speak (omit to use -f or piped stdin)")
     p.add_argument("-f", "--file", help="UTF-8 text or Markdown file")
@@ -171,7 +209,9 @@ def main() -> None:
     if not version:
         raise SystemExit(f"error: {ptts} does not run here. Check this computer meets ptts's requirements (see the skill's SKILL.md).")
     if args.list_voices:
-        listing = subprocess.run([str(ptts), "--list-voices"], capture_output=True, text=True, encoding="utf-8")
+        listing = subprocess.run([str(ptts), "--list-voices"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if listing.returncode != 0:
+            raise SystemExit(f"error: ptts --list-voices failed (exit code {listing.returncode}):\n{listing.stderr.strip()[-1500:]}")
         print("\n".join(line for line in listing.stdout.splitlines() if line.split("\t")[1:2] == ["en"]))
         return
 
@@ -183,9 +223,25 @@ def main() -> None:
     parts = chunks(text)
     if not parts:
         raise SystemExit("error: the text is empty")
-    out = output_path(args, stem)
+    out = Path(args.output) if args.output else reserve_output(stem)
+    try:
+        seconds, wall = render(ptts, args, parts, out)
+    except BaseException:
+        if not args.output:
+            out.unlink(missing_ok=True)  # the empty file reserve_output created
+        raise
+    print(f"{seconds / 60:.1f} min audio in {wall:.0f} s ({args.model}, {args.voice})", file=sys.stderr)
+    print(out.resolve())
+    if args.play:
+        play(out)
 
+
+def render(ptts: Path, args, parts: list[str], out: Path) -> tuple[float, float]:
+    """Render each chunk with ptts and join them into `out`; return (audio seconds, wall seconds)."""
     started = time.time()
+    # Unless TTS_PTTS_LOG=1, keep ptts quiet: its default info log includes the normalized text.
+    show_log = os.environ.get("TTS_PTTS_LOG") == "1"
+    env = os.environ if show_log else {**os.environ, "RUST_LOG": "warn"}
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tts-", dir=WORK_DIR) as tmp:
         wavs = []
@@ -193,30 +249,34 @@ def main() -> None:
             if len(parts) > 1:
                 print(f"chunk {i}/{len(parts)} ({len(part):,} chars)", file=sys.stderr, flush=True)
             wav = Path(tmp) / f"{i:04d}.wav"
-            run = subprocess.run(ptts_cmd(ptts, args, part, wav), capture_output=True, text=True, encoding="utf-8", errors="replace")
+            quiet = {} if show_log else {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            run = subprocess.run(ptts_cmd(ptts, args, part, wav), env=env, **quiet)
             if run.returncode != 0 or not wav.is_file():
-                raise SystemExit(f"error: ptts failed on chunk {i}:\n{(run.stderr or run.stdout).strip()[-1500:]}")
+                raise SystemExit(ptts_error(run, i))
             wavs.append(wav)
 
         out.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(wavs[0]), "rb") as first:
             params = first.getparams()
         silence = lambda s: b"\0" * (int(params.framerate * s) * params.sampwidth * params.nchannels)  # noqa: E731
+        data = 2 * len(silence(args.pad)) + (len(wavs) - 1) * len(silence(CHUNK_GAP_S))
+        for wav in wavs:
+            with wave.open(str(wav), "rb") as src:
+                if src.getparams()[:3] != params[:3]:
+                    raise SystemExit("error: chunks came back in different WAV formats")
+                data += src.getnframes() * params.sampwidth * params.nchannels
+        if data > WAV_MAX_DATA:
+            raise SystemExit(f"error: the audio is {data / 2**30:.1f} GiB, over the 4 GiB WAV limit. "
+                             "Split the text into smaller files and render each one.")
         with wave.open(str(out), "wb") as dst:
             dst.setparams(params)
             dst.writeframes(silence(args.pad))
             for i, wav in enumerate(wavs):
                 with wave.open(str(wav), "rb") as src:
-                    if src.getparams()[:3] != params[:3]:
-                        raise SystemExit("error: chunks came back in different WAV formats")
                     dst.writeframes((silence(CHUNK_GAP_S) if i else b"") + src.readframes(src.getnframes()))
             dst.writeframes(silence(args.pad))
             seconds = dst.getnframes() / params.framerate
-    wall = time.time() - started
-    print(f"{seconds / 60:.1f} min audio in {wall:.0f} s ({args.model}, {args.voice})", file=sys.stderr)
-    print(out.resolve())
-    if args.play:
-        play(out)
+    return seconds, time.time() - started
 
 
 if __name__ == "__main__":

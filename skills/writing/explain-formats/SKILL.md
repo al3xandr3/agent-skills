@@ -21,9 +21,9 @@ ASD-STE100 is the controlled language for aerospace maintenance manuals. LLMs kn
 
 "80%" is a mnemonic, not a compliance level: borrow the main STE habits and keep a natural tone. This section covers only selected STE rules, not the full standard (its controlled dictionary and complete rule set).
 
-- Use the main STE habits: one thought per sentence, short sentences, one meaning per word, the condition before the step, instructions as direct commands. If the `technical-writing` skill is installed, call the Skill tool with "technical-writing" and apply its "STE rules" section.
+- Use the main STE habits: one thought per sentence, short sentences, one meaning per word, the condition before the step, instructions as direct commands. If the `technical-writing` skill is installed (plugin installs list it as `al3xandr3-skills:technical-writing`), load it and apply its "STE rules" section.
 - Break a rule when following it makes the sentence stiff or unnatural. Keep the clarity and the natural tone.
-- If the `unslop` skill is installed, call the Skill tool with "unslop" on the result.
+- If an `unslop` skill is installed, load it and apply it to the result.
 - Never call this output "ASD-STE100" or "STE-compliant".
 
 **Strict ASD-STE100 is a separate request.** If the user asks for real STE conformance, follow the standard itself, not this section. Do not claim conformance unless you checked the text against the official standard (rules and dictionary). If you cannot get the standard, say the result is unchecked.
@@ -43,7 +43,7 @@ LLMs are strong at front-end code. A working page with sliders beats a paragraph
 - Write one self-contained `.html` file: inline CSS and JS, no build step. Load a library from a CDN only when it saves real work, such as a charting library.
 - Give every input a slider or field, and update the output live.
 - Save it in the system temp folder unless the user names a place. Open it in a browser and check that it works before you report it done.
-- For a polished or lasting page, call the Skill tool with a front-end design skill if one is installed (for example "impeccable").
+- For a polished or lasting page, load a front-end design skill if one is installed (for example `impeccable`).
 
 ## 4. Explainer video (3Blue1Brown style)
 
@@ -54,7 +54,7 @@ A fully custom animated video on any topic. Prompt shape: "Create a 3Blue1Brown-
   - Joining audio and video: ffmpeg. Check with `ffmpeg -version`.
   - If either is missing, tell the user and ask before you install anything.
 - Narration, in this order:
-  1. Local text to speech. If the `text-to-speech` skill is installed, call the Skill tool with "text-to-speech". It needs no key.
+  1. Local text to speech. If the `text-to-speech` skill is installed (plugin installs list it as `al3xandr3-skills:text-to-speech`), load it. It needs no key.
   2. A hosted voice such as ElevenLabs, only if its key is already set in the environment (for example `ELEVENLABS_API_KEY`) and the user agrees to send the narration text to that service. Ask first, every time. Never ask the user to paste a key into the chat. If the key is missing, tell the user which variable to set.
   3. Neither: make the video with on-screen captions and no voice, and say so.
 - Plan first: write the script, split it into scenes, and show the user the plan before you render. Rendering is slow.

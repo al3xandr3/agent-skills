@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """density: fixed-rule helpers for the text-density skill (stdlib only).
 
-  prep <file> <workdir>     copy text, number sentences, plan chunks, surface stats
+  prep <file> [workdir]     copy text, number sentences, plan chunks, surface stats
+                            (no workdir: creates a fresh private temp dir and prints it)
   count <workdir>           word count of each drafted summary in coverage.json against its budget
   report <workdir>          validate units.json + coverage.json, compute the density report
   compare <workdir>...      one table across finished reports
@@ -11,6 +12,7 @@ import json
 import math
 import re
 import sys
+import tempfile
 import unicodedata
 import zlib
 from pathlib import Path
@@ -105,23 +107,35 @@ def surface_stats(text):
     return {
         "mattr100": round(mattr, 3),
         "repeated_trigram_rate": round(rep / max(n - 2, 1), 3),
-        "gzip_ratio": round(len(zlib.compress(raw, 9)) / max(len(raw), 1), 3),
+        "zlib_ratio": round(len(zlib.compress(raw, 9)) / max(len(raw), 1), 3),
     }
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        sys.exit(f"cannot read {path}: {getattr(e, 'strerror', None) or e}")
 
 
 def load_json(path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        sys.exit(f"missing {path}")
+        return json.loads(read_text(path))
     except json.JSONDecodeError as e:
         sys.exit(f"{path}: invalid JSON: {e}")
 
 
 def cmd_prep(a):
-    text = Path(a.file).read_text(encoding="utf-8-sig")
-    wd = Path(a.workdir)
-    wd.mkdir(parents=True, exist_ok=True)
+    text = read_text(a.file)
+    if a.workdir:
+        wd = Path(a.workdir)
+        wd.mkdir(parents=True, exist_ok=True)
+        stale = [f for f in ("units.json", "coverage.json", "report.json") if (wd / f).exists()]
+        if stale:
+            sys.exit(f"{wd} already holds {', '.join(stale)} from an earlier run; use a new workdir")
+    else:
+        wd = Path(tempfile.mkdtemp(prefix="text-density-"))
+        print(f"workdir {wd}")
     (wd / "source.txt").write_text(text, encoding="utf-8")
     sents = sentences(text)
     (wd / "sentences.txt").write_text("".join(f"[{i}] {s}\n" for i, s in enumerate(sents, 1)), encoding="utf-8")
@@ -162,47 +176,169 @@ def budget_grid(n_words):
 def budget_errors(summaries, n_words):
     errs, seen, grid = [], set(), budget_grid(n_words)
     for s in summaries:
-        b, text = s.get("budget"), s.get("text")
-        if not isinstance(b, int) or b not in grid:
-            errs.append(f"budget {b!r} is not on the schedule {grid}")
+        b, n = s["budget"], len(words(s["text"]))
+        if b not in grid:
+            errs.append(f"budget {b} is not on the schedule {grid}")
         elif b in seen:
             errs.append(f"budget {b} appears twice")
-        if not isinstance(text, str) or not words(text):
-            errs.append(f"budget {b!r}: text must be a non-empty string")
-        elif isinstance(b, int) and len(words(text)) > b:
-            errs.append(f"budget {b}: {len(words(text))} words is over budget")
-        if not isinstance(s.get("covered", []), list):
-            errs.append(f"budget {b!r}: covered must be a list")
         seen.add(b)
+        if not n:
+            errs.append(f"budget {b}: text has no words")
+        elif n > b:
+            errs.append(f"budget {b}: {n} words is over budget")
     return errs
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def is_str(v):
+    return isinstance(v, str)
+
+
+def nonempty_str(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def opt(pred):
+    return lambda v: v is None or pred(v)
+
+
+def check(where, obj, spec, errs):
+    """spec maps key -> (required, predicate, description); appends a message per bad field."""
+    if not isinstance(obj, dict):
+        errs.append(f"{where}: must be an object, got {obj!r}")
+        return False
+    ok = True
+    for k, (req, pred, desc) in spec.items():
+        if k not in obj:
+            if req:
+                errs.append(f"{where}: missing {k!r} ({desc})")
+                ok = False
+        elif not pred(obj[k]):
+            errs.append(f"{where}: {k!r} must be {desc}, got {obj[k]!r}")
+            ok = False
+    return ok
+
+
+def done(path, errs):
+    if errs:
+        sys.exit(f"{path}: fix these, then rerun:\n- " + "\n- ".join(errs))
+
+
+INT_LIST = (lambda v: isinstance(v, list) and all(is_int(x) for x in v), "a list of integer sentence ids")
+
+
+def load_units(path):
+    U, errs = load_json(path), []
+    if check(path.name, U, {
+        "title": (False, opt(is_str), "a string"),
+        "units": (True, lambda v: isinstance(v, list), "a list of unit objects"),
+        "trim": (False, lambda v: isinstance(v, list), "a list of trim objects"),
+    }, errs):
+        for i, u in enumerate(U["units"]):
+            check(f"units[{i}]", u, {
+                "id": (True, nonempty_str, "a non-empty string"),
+                "text": (True, is_str, "a string"),
+                "sentences": (True, *INT_LIST),
+                "tier": (False, opt(is_str), f"one of {TIERS}"),
+                "type": (False, opt(is_str), f"one of {TYPES}"),
+                "repeat_of": (False, opt(is_str), "a unit id string"),
+                "intentional": (False, lambda v: isinstance(v, bool), "true or false"),
+                "why": (False, opt(is_str), "a string"),
+            }, errs)
+        for i, t in enumerate(U.get("trim", [])):
+            check(f"trim[{i}]", t, {
+                "sentence": (True, is_int, "an integer sentence id"),
+                "reason": (True, nonempty_str, "a non-empty string"),
+                "phrase": (False, opt(is_str), "a string copied from the sentence"),
+            }, errs)
+    done(path, errs)
+    return U
+
+
+def load_summaries(path):
+    C, errs = load_json(path), []
+    if check(path.name, C, {"summaries": (True, lambda v: isinstance(v, list), "a list of summary objects")}, errs):
+        for i, s in enumerate(C["summaries"]):
+            if check(f"summaries[{i}]", s, {
+                "budget": (True, is_int, "an integer word budget"),
+                "text": (True, is_str, "a string"),
+                "covered": (True, lambda v: isinstance(v, list), "a list of {unit, quote} objects (may be empty)"),
+            }, errs):
+                for j, c in enumerate(s["covered"]):
+                    check(f"summaries[{i}].covered[{j}]", c, {
+                        "unit": (True, nonempty_str, "a unit id string"),
+                        "quote": (True, is_str, "a verbatim quote string from the summary"),
+                    }, errs)
+    done(path, errs)
+    return C["summaries"]
+
+
+SURFACE = {k: (True, is_num, "a number") for k in ("mattr100", "repeated_trigram_rate", "zlib_ratio")}
+
+
+def load_prep(path):
+    P, errs = load_json(path), []
+    if check(path.name, P, {
+        "words": (True, lambda v: is_int(v) and v >= 0, "a non-negative integer"),
+        "grain": (True, lambda v: v in ("full", "coarse"), "\"full\" or \"coarse\""),
+        "surface": (True, lambda v: isinstance(v, dict), "an object"),
+    }, errs):
+        check(f"{path.name} surface", P["surface"], SURFACE, errs)
+    done(path, errs)
+    return P
+
+
+def load_report(path):
+    R, errs = load_json(path), []
+    if check(path.name, R, {
+        "title": (True, is_str, "a string"),
+        "words": (True, is_int, "an integer"),
+        "units_unique": (True, is_int, "an integer"),
+        "tiers": (True, lambda v: isinstance(v, dict), "an object"),
+        "density_per_100w": (True, is_num, "a number"),
+        "w90_core": (True, opt(is_int), "an integer or null"),
+        "w90_all": (True, opt(is_int), "an integer or null"),
+        "compress_core": (True, opt(is_num), "a number or null"),
+        "compress_all": (True, opt(is_num), "a number or null"),
+        "repetition": (True, opt(is_num), "a number or null"),
+        "max_budget": (True, opt(is_int), "an integer or null"),
+        "grain": (True, is_str, "a string"),
+    }, errs):
+        check(f"{path.name} tiers", R["tiers"], {"core": (True, is_int, "an integer")}, errs)
+    done(path, errs)
+    return R
 
 
 def cmd_report(a):
     wd = Path(a.workdir)
-    text = (wd / "source.txt").read_text(encoding="utf-8")
+    text = read_text(wd / "source.txt")
     sents = sentences(text)
     n_words = sum(len(words(s)) for s in sents)
-    meta = load_json(wd / "prep.json")
-    U = load_json(wd / "units.json")
+    meta = load_prep(wd / "prep.json")
+    U = load_units(wd / "units.json")
     cov = wd / "coverage.json"
-    C = load_json(cov) if cov.exists() else {}
+    summaries = load_summaries(cov) if cov.exists() else []
 
     errs, units = [], {}
-    for u in U.get("units", []):
-        uid = u.get("id")
-        if not uid or uid in units:
-            errs.append(f"unit id missing or duplicated: {uid!r}")
+    for u in U["units"]:
+        uid = u["id"]
+        if uid in units:
+            errs.append(f"unit id duplicated: {uid!r}")
             continue
-        if not isinstance(u.get("text"), str) or not u["text"].strip():
+        if not u["text"].strip():
             errs.append(f"{uid}: text must be a non-empty string")
-        if "intentional" in u and not isinstance(u["intentional"], bool):
-            errs.append(f"{uid}: intentional must be true or false")
         if not u.get("repeat_of") and u.get("tier") not in TIERS:
             errs.append(f"{uid}: tier must be one of {TIERS}")
         if not u.get("repeat_of") and u.get("type") not in TYPES:
             errs.append(f"{uid}: type must be one of {TYPES}")
-        bad = [s for s in u.get("sentences", []) if not isinstance(s, int) or not 1 <= s <= len(sents)]
-        if not u.get("sentences") or bad:
+        if not u["sentences"] or any(not 1 <= s <= len(sents) for s in u["sentences"]):
             errs.append(f"{uid}: sentences must be a non-empty list of ids 1..{len(sents)}")
         if u.get("repeat_of"):
             if u["repeat_of"] not in units:
@@ -212,16 +348,15 @@ def cmd_report(a):
             u["tier"], u["type"] = orig.get("tier"), orig.get("type")
         units[uid] = u
     for t in U.get("trim", []):
-        if not isinstance(t.get("sentence"), int) or not 1 <= t["sentence"] <= len(sents) or not t.get("reason"):
-            errs.append(f"trim entry needs a sentence id 1..{len(sents)} and a reason: {t}")
+        if not 1 <= t["sentence"] <= len(sents):
+            errs.append(f"trim sentence must be an id 1..{len(sents)}: {t}")
         elif t.get("phrase") and norm(t["phrase"]) not in norm(sents[t["sentence"] - 1]):
             errs.append(f"trim phrase not found in sentence [{t['sentence']}]: {t['phrase']!r}")
-    summaries = C.get("summaries", [])
     has_ideas = any(not u.get("repeat_of") for u in units.values())
     if has_ideas and not summaries:
         errs.append("coverage.json has no summaries")
     errs += budget_errors(summaries, n_words)
-    budgets = [s["budget"] for s in summaries if isinstance(s.get("budget"), int)]
+    budgets = [s["budget"] for s in summaries]
     if errs:
         sys.exit("fix these, then rerun report:\n- " + "\n- ".join(errs))
 
@@ -236,12 +371,12 @@ def cmd_report(a):
     for s in sorted(summaries, key=lambda s: s["budget"]):
         body = norm(s["text"])
         covered = set()
-        for c in s.get("covered", []):
-            uid = c.get("unit")
+        for c in s["covered"]:
+            uid = c["unit"]
             if uid not in units:
                 rejected.append((s["budget"], uid, "unknown unit"))
                 continue
-            q = norm(c.get("quote", ""))
+            q = norm(c["quote"])
             if not q or q not in body:
                 rejected.append((s["budget"], uid, "quote not found in summary"))
                 continue
@@ -286,7 +421,7 @@ def cmd_report(a):
     def fmt_w90(v, ids):
         if not ids:
             return "n/a (no units of this kind)"
-        return f"{v} words" if v else f"not reached (> {rep['max_budget']} words)"
+        return f"{v} words" if v else f"not reached within a {rep['max_budget']}-word budget"
 
     def fmt_ratio(v):
         return f"≥ {v}×" if v else "n/a"
@@ -339,7 +474,7 @@ def cmd_report(a):
     sf = rep["surface"]
     out += [
         "",
-        f"Surface (fixed rules): vocabulary variety MATTR {sf['mattr100']} · repeated 3-word phrases {sf['repeated_trigram_rate']:.1%} · gzip ratio {sf['gzip_ratio']}",
+        f"Surface (fixed rules): vocabulary variety MATTR {sf['mattr100']} · repeated 3-word phrases {sf['repeated_trigram_rate']:.1%} · zlib ratio {sf['zlib_ratio']}",
         "Idea counts and coverage are model judgments: compare texts scored in the same run. Quotes are checked for presence, not meaning. W90 is the smallest budget tried, an upper bound, not a proven minimum; compression is rounded down.",
     ]
     print("\n".join(out))
@@ -347,23 +482,24 @@ def cmd_report(a):
 
 def cmd_count(a):
     wd = Path(a.workdir)
-    n_words = load_json(wd / "prep.json")["words"]
-    summaries = load_json(wd / "coverage.json").get("summaries", [])
+    n_words = load_prep(wd / "prep.json")["words"]
+    summaries = load_summaries(wd / "coverage.json")
     for s in summaries:
-        text = s.get("text")
-        print(f"budget {s.get('budget')!r}: {len(words(text)) if isinstance(text, str) else '?'} words")
+        print(f"budget {s['budget']}: {len(words(s['text']))} words")
     print(f"schedule: {budget_grid(n_words)} (last = source length)")
     errs = budget_errors(summaries, n_words)
     print("\n".join(f"PROBLEM: {e}" for e in errs) or "all budgets OK")
+    if errs:
+        sys.exit(1)
 
 
 def cmd_compare(a):
-    rows = [load_json(Path(d) / "report.json") for d in a.workdirs]
+    rows = [load_report(Path(d) / "report.json") for d in a.workdirs]
     print("| Text | Words | Unique ideas | Core | Ideas/100w | W90 core | W90 all | Compression core / all | Repetition | Grain |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         def f(v, n):
-            return "n/a" if not n else (v or f">{r['max_budget']}")
+            return "n/a" if not n else (v or f"not reached ≤{r['max_budget']}")
         g = lambda v: f"≥{v}×" if v else "n/a"
         rp = "n/a" if r["repetition"] is None else r["repetition"]
         print(f"| {r['title']} | {r['words']:,} | {r['units_unique']} | {r['tiers']['core']} | {r['density_per_100w']} | "
@@ -377,7 +513,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("prep")
     s.add_argument("file")
-    s.add_argument("workdir")
+    s.add_argument("workdir", nargs="?")
     s.set_defaults(fn=cmd_prep)
     s = sub.add_parser("report")
     s.add_argument("workdir")

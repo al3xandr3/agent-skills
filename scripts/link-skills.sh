@@ -7,19 +7,43 @@
 #   ~/.agents/skills       Codex, Copilot CLI and other Agent Skills harnesses
 #   ~/.omp/agent/skills    oh-my-pi (omp)
 # A `git pull` then updates every installed skill. Re-run after adding, removing
-# or renaming a skill. A real folder (not a link) with the same name is left
-# alone and reported, so local work is never deleted.
+# or renaming a skill: links into this repo whose skill is gone are removed.
+# A real folder, or a link that points somewhere else, with the same name is
+# left alone and reported, so other installs and local work are never touched.
 set -euo pipefail
 
-repo="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+
+# True when link $1 points into this repo's skills folder.
+owned() {
+  case "$(readlink "$1")" in "$repo/skills/"*) return 0 ;; esac
+  [ -e "$1" ] || return 1
+  case "$(cd -P "$1" && pwd)" in "$repo/skills/"*) return 0 ;; esac
+  return 1
+}
 
 for dest in "$HOME/.claude/skills" "$HOME/.agents/skills" "$HOME/.omp/agent/skills"; do
   [ -d "$(dirname "$dest")" ] || continue
   mkdir -p "$dest"
+
+  # Remove links this script made for skills that no longer exist (the folder can
+  # outlive its SKILL.md, for example when __pycache__ is left behind).
+  for link in "$dest"/*; do
+    if [ -L "$link" ] && [ ! -e "$link/SKILL.md" ] && owned "$link"; then
+      rm "$link"
+      echo "removed $link (skill gone)"
+    fi
+  done
+
   while IFS= read -r -d '' skill_md; do
     src="$(dirname "$skill_md")"
     target="$dest/$(basename "$src")"
-    if [ -e "$target" ] && [ ! -L "$target" ]; then
+    if [ -L "$target" ]; then
+      if ! owned "$target"; then
+        echo "warning: skipped $target (a link to $(readlink "$target"), not this repo)" >&2
+        continue
+      fi
+    elif [ -e "$target" ]; then
       echo "warning: skipped $target (a real folder, not a link)" >&2
       continue
     fi

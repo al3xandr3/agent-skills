@@ -64,7 +64,7 @@ One document, one mode. Don't mix modes. Split and link instead.
 
 ## Voice and specifics
 
-- If the `unslop` skill is installed, call the Skill tool with "unslop" for every document this skill touches. That skill owns the catalog of AI patterns.
+- If an `unslop` skill is installed, load it for every document this skill touches. That skill owns the catalog of AI patterns.
 - PR descriptions and commit messages are writing too. Every layer except Diátaxis applies to them. A PR body is a briefing a reviewer reads in under a minute. Link logs and long tables instead of pasting them.
-- Every number in the document needs its source: the query, notebook, or dashboard that produced it. For a measured result, call the Skill tool with "explain-the-number".
+- Every number in the document needs its source: the query, notebook, or dashboard that produced it. For a measured result, load the `explain-the-number` skill if it is installed (plugin installs list it as `al3xandr3-skills:explain-the-number`).
 - Write only names, commands, and behavior you were given or verified. Mark anything else as a placeholder, such as `<week column>`, and list the open questions after the document. Never invent a destructive step (delete, drop, overwrite, force). If one may be needed, write the check that decides it and tell the reader to stop and confirm with the owner.

@@ -6,7 +6,7 @@ license: MIT
 
 # Explain the number
 
-- **Write the decision before you run.** Name the result that would change it, and the noise floor. Stop when the run-to-run or period-to-period spread is larger than the effect.
+- **Write the decision before you run.** Name the result that would change it, and the noise floor. Build an interval for the effect from the run-to-run or period-to-period spread. If that interval crosses the threshold that would change the decision, the result is inconclusive: say so, do not act on it.
 - **Name what drives the result.** Say which segment, population, feature, or period produces the number, from a breakdown of the actual data. A story from reading the query is not a driver.
 - **List what else the number could be measuring, and rule out each with evidence.** Check at least:
   - Leakage: a feature, filter, or label that uses information from after the prediction time.

@@ -36,8 +36,9 @@ $zipAsset = $release.assets | Where-Object name -eq $zipName
 $sumsAsset = $release.assets | Where-Object name -eq 'SHA256SUMS'
 if (-not $zipAsset -or -not $sumsAsset) { throw "Release v$latest has no $zipName or SHA256SUMS" }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "ptts-install-$latest"
-New-Item -ItemType Directory -Force $tmp | Out-Null
+# A new folder for every run: nothing left in it by an earlier run or another user can be installed.
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "ptts-install-$([guid]::NewGuid())"
+New-Item -ItemType Directory $tmp | Out-Null
 try {
     $zip = Join-Path $tmp $zipName
     $sums = Join-Path $tmp 'SHA256SUMS'
@@ -49,9 +50,12 @@ try {
     $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
     if ($actual -ne $expected) { throw "SHA-256 mismatch for ${zipName}: expected $expected, got $actual" }
 
-    Expand-Archive $zip -DestinationPath $tmp -Force
-    $new = Get-ChildItem $tmp -Recurse -Filter 'ptts.exe' | Select-Object -First 1
-    if (-not $new) { throw "$zipName has no ptts.exe" }
+    # Extract only the verified zip, into its own folder, and take ptts.exe from there.
+    $unzipped = Join-Path $tmp 'unzipped'
+    Expand-Archive $zip -DestinationPath $unzipped
+    $new = @(Get-ChildItem $unzipped -Recurse -Filter 'ptts.exe')
+    if ($new.Count -ne 1) { throw "$zipName has $($new.Count) ptts.exe files, expected 1" }
+    $new = $new[0]
     $dir = Split-Path -Parent $Exe
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item $new.FullName $Exe -Force

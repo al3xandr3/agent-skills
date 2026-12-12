@@ -18,16 +18,16 @@ Script: `scripts/density.py` in this skill's folder. Run it with `python scripts
 | Unique ideas | Idea units after merging repeats |
 | Core points | Ideas a summary can't drop without changing what a reader takes away. This answers "10 points or 100?" |
 | Density | Unique ideas per 100 words: how tightly it is written |
-| W90 core / W90 all | Smallest word budget tried whose summary keeps ≥ 90% of core / all ideas: how much content there is |
+| W90 core / W90 all | Smallest word budget tried whose summary keeps ≥ 90% of core / all ideas: how much content there is. "Not reached within an N-word budget" means no summary tried got there; it says nothing about budgets not tried |
 | Compression | Source words ÷ W90. **Core compression is the signal-vs-noise headline**: how much shorter the essential content can be said. Near 1× means almost every word carries content; high means padding |
 | Repetition | (unique + unplanned repeats) ÷ unique; 1.00 means nothing is said twice by accident. Intentional repeats are listed but not counted. Padding usually shows up as high compression, not as repetition: vague filler adds no units at all |
 | Repeated ideas, trim candidates | Listed separately, for the writer to decide |
 
 ## Procedure
 
-1. **Prep.** Save pasted text to a file first. Pick a workdir (default: a `text-density/<slug>` folder in the system temp folder), then run:
-   `density.py prep <file> <workdir>`
-   It writes `source.txt`, numbered `sentences.txt`, and `prep.json`, and prints the grain and chunk plan.
+1. **Prep.** Save pasted text to a file first, then run:
+   `density.py prep <file>`
+   It creates a fresh private workdir in the system temp folder and prints its path; use that path as `<workdir>` below. It writes `source.txt`, numbered `sentences.txt`, and `prep.json`, and prints the grain and chunk plan. Never reuse a workdir for a new run: `prep` refuses one that already holds `units.json`, `coverage.json` or `report.json`.
 2. **Extract units** into `<workdir>/units.json` (schema below), one chunk at a time for long texts, following the unit rubric. Give each unit the sentence ids it comes from. Never invent a unit to fill the file: if the text has none (a greeting, a bare question), write `{"units": []}`, skip steps 3–7, and the report shows 0 ideas with W90, compression and repetition as n/a.
 3. **Mark repeats.** When a unit restates an earlier one (same content, any wording, anywhere in the text), keep it as its own entry with `repeat_of` set to the first id. It needs only `id`, `text`, `sentences`, `repeat_of`; the script copies tier and type from the original. For texts with several chunks, do a merge pass across chunks after extraction. Set `"intentional": true` and a short `why` when the repeat does a job: a conclusion restating the thesis, a recap, the closing Point in a PREP answer, deliberate emphasis in speech. Omitting `intentional` means false.
    A sentence that conflicts with another (different date, number or status) is not a repeat: extract it as its own unit and name the conflict in your reading in step 8.
@@ -37,10 +37,11 @@ Script: `scripts/density.py` in this skill's folder. Run it with `python scripts
    - is plain readable prose or bullets a stranger could understand without the source;
    - uses no invented abbreviations, codes or symbols to squeeze content in; standard units and symbols (%, s, dB, km, $) are fine;
    - tries to keep as many units as fit, core first, then support, then detail;
-   - stays at or under its budget. Words are runs of letters and digits; hyphens and apostrophes join a word, while slashes, dots and em dashes split it, so URLs and paths count as several words. Draft the summaries into `coverage.json`, then run `density.py count <workdir>` to check every budget before judging.
+   - stays at or under its budget. Words are runs of letters and digits; hyphens and apostrophes join a word, while slashes, dots and em dashes split it, so URLs and paths count as several words. Draft the summaries into `coverage.json`, then run `density.py count <workdir>` to check every budget before judging; it exits nonzero on any problem.
 7. **Judge coverage** into `<workdir>/coverage.json`. A unit is kept only if a reader of the summary alone would learn its full content, including its essential qualifiers (see the unit rubric). Partial means not kept. Every kept unit needs a verbatim `quote` from the summary that contains the unit's subject, claim and essential qualifiers, not just a matching keyword; the script rejects quotes it can't find, so re-judge any summary you edit afterwards. Judge strictly; when your harness can spawn subagents, give the judging to a fresh agent that sees only `units.json` and the summaries, not the source.
 8. **Report.** Run `density.py report <workdir>`. Fix any validation errors it prints and rerun. Show the user its Markdown, then add at most three lines of your own reading: what drives the density, the biggest repeat, the most useful cut.
    For several texts, run `density.py compare <workdir1> <workdir2> …`.
+9. **Clean up.** After reporting (and after `compare`, for several texts), delete each workdir: it holds a plain copy of the source text.
 
 ## Unit rubric
 
@@ -100,7 +101,7 @@ The script copies a repeat's `tier` and `type` from the original; only originals
 - With few core points, 90% means all of them (7 core points need 7 kept), so one strict miss moves W90 core up a whole doubling. The curve shows kept counts so you can see this.
 - When W90 all equals the source length, a summary needs about as many words as the source to keep 90% of everything; check the curve's "words used" column for the real length. Only the core numbers then say how compressible the text is.
 - Density and W90 answer different questions. In testing, a tight speech and a padded press release had similar density (6.6 and 6.4 ideas per 100 words) while core compression separated them (1.3× and 14.6×). A long textbook can have medium density and a very high W90.
-- Surface stats (vocabulary variety, repeated three-word phrases, gzip ratio) come from fixed rules and are only comparable between texts of similar length.
+- Surface stats (vocabulary variety, repeated three-word phrases, zlib compression ratio) come from fixed rules and are only comparable between texts of similar length.
 - Spoken transcripts: fillers ("um", "you know") are not units; a framework's deliberate restatement is an intentional repeat.
 
 Background and sources: `SOURCE.md`.

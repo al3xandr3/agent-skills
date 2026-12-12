@@ -16,6 +16,18 @@ from pathlib import Path
 
 # A line that is only a page number: "12", "12 of 300", "Page 12", "p. xii".
 # A bare Roman numeral is not matched: "I", "Mild" or "Civil" alone on a line are words.
+# A known HTML tag with optional attributes and self-closing slash. Only listed names count, and
+# attributes must look like attributes, so "x<y && z>x" or "a <b && c> d" stay as written.
+HTML_TAG_NAMES = (
+    "a|b|i|u|s|em|strong|br|hr|p|div|span|sup|sub|img|code|pre|kbd|mark|small|del|ins|details|summary|"
+    "font|center|ul|ol|li|table|thead|tbody|tr|td|th|iframe|video|audio|source|h[1-6]|blockquote|section|figure|figcaption"
+)
+HTML_TAG = re.compile(
+    rf"</?(?:{HTML_TAG_NAMES})"
+    r"(?:\s+[A-Za-z_:][\w:.-]*(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'<>=`]+))?)*\s*/?>",
+    re.IGNORECASE,
+)
+
 PAGE_ONLY = re.compile(
     r"^\s*(?:(?:page|p\.)\s*(?:[ivxlcdm]+|\d+)|\d+)(?:\s+of\s+\d+)?\s*$",
     re.IGNORECASE,
@@ -50,7 +62,7 @@ def clean_audiobook_text(raw: str) -> str:
 
     # Remove HTML tags and common ebook anchors while retaining enclosed prose.
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", "", text)
+    text = HTML_TAG.sub("", text)
     text = re.sub(r"\{#[^}]+\}", "", text)
 
     cleaned_lines: list[str] = []
@@ -82,9 +94,10 @@ def clean_audiobook_text(raw: str) -> str:
     text = re.sub(r"https?://\S+|www\.\S+", "", text)
     text = text.replace("©", "").replace("®", "").replace("™", "")
 
-    # Make slash constructions speak naturally instead of saying “slash.”
-    text = re.sub(r"(?<=\w)\s*/\s*(?=\w)", " or ", text)
-    text = re.sub(r"\s+/\s+", ", ", text)
+    # Make slash constructions speak naturally instead of saying “slash.” Numbers such as 1/2
+    # or 24/7 keep their slash.
+    text = re.sub(r"(?<=[^\W\d])\s*/\s*(?=[^\W\d])", " or ", text)
+    text = re.sub(r"(?<![\d\s])\s+/\s+(?![\d\s])", ", ", text)
 
     # Normalize punctuation debris left after emphasis markers are removed.
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
@@ -103,7 +116,7 @@ def audit_text(text: str) -> dict[str, int]:
         "backticks": text.count("`"),
         "backslashes": text.count("\\"),
         "markdown_links": len(re.findall(r"\[[^]]+\]\([^)]+\)", text)),
-        "html_tags": len(re.findall(r"<[^>]+>", text)),
+        "html_tags": len(HTML_TAG.findall(text)),
         "markdown_headings": len(re.findall(r"^\s*#{1,6}\s+", text, re.MULTILINE)),
         "horizontal_rules": len(re.findall(r"^\s*[-*_]{3,}\s*$", text, re.MULTILINE)),
         "page_number_lines": sum(1 for line in text.splitlines() if PAGE_ONLY.fullmatch(line.strip())),

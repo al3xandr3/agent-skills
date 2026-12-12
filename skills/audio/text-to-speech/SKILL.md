@@ -2,16 +2,18 @@
 name: text-to-speech
 description: "Turn text, a file, or a Markdown note into a spoken WAV file on the local CPU with Gradium's open Phonon model: no cloud service, no API key. Use when the user says TTS, text to speech, read this aloud, convert this to audio, make an audio version of a note or document, or wants audiobook or podcast-style narration."
 license: MIT
-compatibility: "Needs Python 3.9+ and Gradium's ptts command line (Windows x64, macOS, Linux). The first run downloads the Phonon 31m model and the chosen voice from Hugging Face (about 70 MB); after that it runs offline."
+compatibility: "Needs Python 3.9+ and Gradium's ptts command line (Windows x64, macOS, Linux). The first run downloads the Phonon 31m model and the chosen voice from Hugging Face (about 70 MB). Later runs use the cache, but ptts still contacts the Hugging Face Hub on each run unless HF_HUB_OFFLINE=1 is set."
 ---
 
 # Text to speech
 
-`scripts/tts.py` (in this skill's folder) wraps `ptts`, the official command line of Gradium's [Phonon](https://github.com/gradium-ai/xn-ptts) model. It adds file and pipe input, Markdown cleanup, any text length, and one WAV output. Standard library only.
+`scripts/tts.py` (in this skill's folder) wraps `ptts`, the official command line of Gradium's [Phonon](https://github.com/gradium-ai/xn-ptts) model. It adds file and pipe input, Markdown cleanup, long texts rendered in chunks, and one WAV output. Standard library only.
 
 - **Model:** Phonon 31m (English, Apache-2.0) by default.
 - **Voice:** `Easton`. `python scripts/tts.py --list-voices` lists the English voices.
-- **Output:** one 24 kHz mono WAV. The **last line of stdout is the output path**.
+- **Output:** one 24 kHz mono 16-bit WAV. The **last line of stdout is the output path**. A WAV file holds at most 4 GiB, about 24.8 hours of audio; for longer texts `tts.py` stops before writing and asks you to split the text.
+- **Privacy:** the text goes only to the local `ptts` process, as a command-line argument. Synthesis runs on this computer. `tts.py` sets ptts's log level to `warn` and hides its output; on a failure it prints only the exit code, so the text is not repeated in error output.
+- **Network:** the first run downloads the model and voice. Later runs read them from the Hugging Face cache, but ptts still asks the Hub for the model's file list. Like other Hugging Face Hub clients, these requests can carry a saved Hugging Face token (from `hf auth login`, `huggingface-cli login` or `HF_TOKEN`) even for the public 31m model. Set `HF_HUB_OFFLINE=1` to make no network request; it works only when the model and the chosen voice are already cached.
 
 ## Setup check (first use)
 
@@ -37,7 +39,7 @@ Prefer `-f` over a long quoted argument: it has no length limit. Text that isn't
 
 ## Output
 
-- Default folder: `TTS_OUT` if set, otherwise the current folder. The file is named after the input file, or `tts-<timestamp>.wav`. Pass `-o` for a meaningful name.
+- Default folder: `TTS_OUT` if set, otherwise the current folder. The file is named after the input file, or `tts-<timestamp>.wav`; a name already taken gets a timestamp or number suffix, so nothing is overwritten. Pass `-o` for a meaningful name.
 - Report the path and the duration (printed on stderr). Add `--play` only if the user wants to listen right away.
 
 ## Options
@@ -55,7 +57,7 @@ python scripts/tts.py [TEXT] | -f FILE | (stdin)
   --check              show which ptts, model and output folder would be used
 ```
 
-Environment: `PTTS` (path to the executable), `TTS_MODEL`, `TTS_VOICE`, `TTS_OUT`.
+Environment: `PTTS` (absolute path to the executable; a relative path is rejected), `TTS_MODEL`, `TTS_VOICE`, `TTS_OUT`, `HF_HUB_OFFLINE` (passed to ptts), `TTS_PTTS_LOG=1` (show ptts's own log; it includes the text). Without `PTTS`, `tts.py` looks for `ptts` (`ptts.exe` on Windows) only in absolute `PATH` folders and the install folder, never in the current folder.
 
 ## Speed and long texts
 
@@ -73,4 +75,5 @@ Phonon 40m scored slightly higher with listeners (Elo 2117 vs 2098 on Gradium's 
 - **`ptts not found`:** run the setup check above.
 - **Unknown voice:** run `--list-voices` and pick from that list.
 - **Cleanup warning about leftover artifacts:** the audio is still made. Mention that symbols such as `>` may be read aloud.
-- **40m fails with an access or 401 error:** the user has not accepted the model terms or is not logged in. Use `-m 31m`.
+- **`ptts failed ... (exit code N)`:** the error shows only the exit code, because ptts's log includes the text. To see the cause, rerun a short test phrase with `TTS_PTTS_LOG=1`, not the user's text.
+- **40m fails:** the user has probably not accepted the model terms or is not logged in (the `TTS_PTTS_LOG=1` log shows a 401 or access error). Use `-m 31m`.

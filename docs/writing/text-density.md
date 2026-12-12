@@ -15,7 +15,7 @@ Type `/text-density`, or the agent reaches for it automatically when you ask how
 | Unique ideas | idea units after merging repeats |
 | Core points | ideas a summary cannot drop |
 | Density | unique ideas per 100 words |
-| W90 core / all | smallest summary that keeps 90% of the core / all ideas |
+| W90 core / all | smallest word budget tried whose summary keeps 90% of the core / all ideas; the curve also shows the words each summary actually used. "Not reached within an N-word budget" means no budget tried was enough |
 | Core compression | source words divided by W90 core |
 | Repetition | how much is said twice by accident |
 

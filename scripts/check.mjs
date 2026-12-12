@@ -1,14 +1,15 @@
 // Repo checks. Run with `npm run check`; CI runs it on every push.
 //
 // - Every SKILL.md frontmatter parses with `yaml` (the parser the skills.sh installer uses)
-//   and follows the Agent Skills spec: name matches its folder, name format, length limits.
+//   and follows the Agent Skills spec: only spec fields, field types, name matches its
+//   folder, name format, length limits.
 // - Every skill is listed in .claude-plugin/plugin.json, linked from README.md and its
 //   category README, and has agents/openai.yaml and a docs page at docs/<category>/<name>.md.
 // - No em dashes in Markdown prose.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseDocument } from "yaml";
+import { isMap, isScalar, parseDocument } from "yaml";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const failures = [];
@@ -28,6 +29,7 @@ function* walk(dir) {
 const files = [...walk(root)].map((p) => posix(relative(root, p)));
 const skillFiles = files.filter((f) => f.startsWith("skills/") && f.endsWith("/SKILL.md"));
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const FIELDS = new Set(["name", "description", "license", "compatibility", "metadata", "allowed-tools"]);
 
 const plugin = JSON.parse(read(".claude-plugin/plugin.json"));
 const pluginSkills = new Set(plugin.skills.map((s) => s.replace(/^\.\//, "")));
@@ -38,7 +40,7 @@ for (const file of skillFiles) {
   const [, category, folder, ...rest] = dir.split("/");
   if (rest.length) fail(file, "skills must sit at skills/<category>/<name>/SKILL.md");
 
-  const match = read(file).match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const match = read(file).match(/^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
   if (!match) {
     fail(file, "no frontmatter block");
     continue;
@@ -49,8 +51,26 @@ for (const file of skillFiles) {
     continue;
   }
   const data = doc.toJS() ?? {};
+  if (typeof data !== "object" || Array.isArray(data)) {
+    fail(file, "frontmatter is not a mapping");
+    continue;
+  }
+  for (const key of Object.keys(data)) {
+    if (!FIELDS.has(key)) fail(file, `unknown frontmatter field \`${key}\``);
+  }
   for (const key of ["name", "description"]) {
     if (typeof data[key] !== "string" || !data[key].trim()) fail(file, `missing \`${key}\``);
+  }
+  for (const key of ["license", "compatibility", "allowed-tools"]) {
+    if (data[key] !== undefined && (typeof data[key] !== "string" || !data[key].trim()))
+      fail(file, `\`${key}\` must be a non-empty string`);
+  }
+  if (data.metadata !== undefined) {
+    // Check the YAML node, not toJS(): conversion turns a key like 42 into the string "42".
+    const meta = doc.get("metadata", true);
+    if (!isMap(meta) || meta.items.some((p) => !isScalar(p.key) || typeof p.key.value !== "string" ||
+        !isScalar(p.value) || typeof p.value.value !== "string"))
+      fail(file, "`metadata` must map strings to strings");
   }
   if (typeof data.name === "string") {
     if (data.name !== folder) fail(file, `name "${data.name}" does not match folder "${folder}"`);
@@ -58,7 +78,7 @@ for (const file of skillFiles) {
   }
   if (typeof data.description === "string" && data.description.length > 1024)
     fail(file, `description is ${data.description.length} chars (max 1024)`);
-  if (data.compatibility !== undefined && String(data.compatibility).length > 500)
+  if (typeof data.compatibility === "string" && data.compatibility.length > 500)
     fail(file, "compatibility is over 500 chars");
 
   if (!pluginSkills.has(dir)) fail(file, "not listed in .claude-plugin/plugin.json `skills`");
